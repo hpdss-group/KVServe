@@ -1,18 +1,24 @@
 # KVServe
 
-[![vLLM V1](https://img.shields.io/badge/vLLM-V1-4b5563)](https://github.com/vllm-project/vllm)
+[![vLLM](https://img.shields.io/badge/vLLM-integration%20PR-4b5563)](https://github.com/vllm-project/vllm/issues/69439)
+[![SGLang](https://img.shields.io/badge/SGLang-integration%20PR-4b5563)](https://github.com/sgl-project/sglang/pull/48590)
 ![KV compression](https://img.shields.io/badge/KV%20compression-9x-2563eb)
 ![PD communication](https://img.shields.io/badge/PD%20comm-8x%20faster-16a34a)
 ![Latency](https://img.shields.io/badge/E2E%20latency-7.5x%20lower-9333ea)
 ![Accuracy](https://img.shields.io/badge/accuracy-preserved-15803d)
 ![License](https://img.shields.io/badge/license-Apache--2.0-64748b)
 
-**Service-aware KV-cache compression for bandwidth-efficient disaggregated LLM serving.**
+**Service-aware KV-cache compression for efficient transfer and storage in LLM serving.**
 
-KVServe is a **vLLM KV connector extension** that reduces KV-cache traffic in disaggregated prefill/decode serving. It plugs into vLLM without forking the runtime, keeps scheduling and KV block management inside vLLM, and only handles KV transfer plus optional compression.
+KVServe is a **modular KV-cache compression library and runtime** for LLM serving. It reduces the cost of moving and storing KV caches across prefill/decode (P/D) workers and memory/storage tiers, combining configurable transforms, quantization, and lossless codecs with optimized GPU kernels and service-aware profile selection. Its compression runtime is independent of the transport backend, allowing serving frameworks to retain their native scheduling, cache management, and data movement.
+
+KVServe provides an out-of-tree vLLM V1 connector, and upstream integration efforts are underway in both **vLLM** and **SGLang**, starting with Mooncake P/D transfer and storage-tier integration in vLLM.
 
 ## 🔥 News
 
+- **[2026-11-24]** Submitted two additional vLLM PRs for [compression session management and hybrid KV transfer (#69527)](https://github.com/vllm-project/vllm/pull/69527) and [Mooncake Store compression (#69528)](https://github.com/vllm-project/vllm/pull/69528).
+- **[2026-11-23]** Submitted an updated vLLM [RFC for a reusable KV compression layer (#69439)](https://github.com/vllm-project/vllm/issues/69439) and the first [Mooncake P/D compression PR (#69441)](https://github.com/vllm-project/vllm/pull/69441).
+- **[2026-11-05]** Submitted the [SGLang integration PR (#48590)](https://github.com/sgl-project/sglang/pull/48590) for optional KVServe compression in Mooncake P/D transfer, following [RFC #39740](https://github.com/sgl-project/sglang/issues/39740).
 - **[2026-08-30]** KVServe now accelerates compression with TileLang fused kernels and supports the LC lossless compression backend. ⚡
 - **[2026-08-18]** Our team presented KVServe at **ACM SIGCOMM 2026** in Denver! Watch the [presentation video](https://www.youtube.com/watch?v=7qpuJ-W4D6w). 🎥
 - **[2026-05-13]** KVServe is now on arXiv! Read the paper here: [arXiv:2605.13734](https://arxiv.org/abs/2605.13734). 🚀
@@ -36,7 +42,7 @@ ACCURACY                █████████  preserved
 
 ## Where KVServe Helps
 
-KVServe is most useful when KV transfer is on the critical path.
+KVServe targets KV transfer and storage bottlenecks: reducing bytes moved between workers, accelerating retrieval from lower memory/storage tiers, and increasing effective cache capacity with compact representations. The upstream storage integration is currently under review.
 
 | Scenario | Bandwidth | Communication Path | KVServe Benefit |
 |---|---:|---|---|
@@ -50,15 +56,16 @@ When bandwidth is abundant, KVServe can select lighter compression or disable co
 
 ## Key Features
 
-- **Plug into vLLM**: use `kv_connector_module_path`, no vLLM fork required.
-- **Compress only KV traffic**: vLLM keeps native scheduling and KV block management.
+- **Reusable compression runtime**: integrate KV compression independently of the transfer or storage backend; see the [runtime API](docs/compression-runtime.md).
+- **Serving framework integrations**: an out-of-tree vLLM V1 connector is available; native Mooncake integrations in vLLM and SGLang are under review.
+- **KV transfer and storage**: reduce P/D traffic and support compression for hierarchical KV-cache storage through ongoing upstream integration.
 - **Service-aware selection**: choose compression profiles based on bandwidth, SLO, and quality budget.
 - **Modular compression pipeline**: configure Transform / Quantizer / Codec independently.
 - **Support PD + TP**: validated for two-engine PD and homogeneous tensor parallelism.
 
 ## Installation
 
-Use an environment that already has a compatible vLLM installation, then install KVServe from the repository root:
+For the out-of-tree vLLM connector and serving examples below, use an environment that already has a compatible vLLM installation, then install KVServe from the repository root. For standalone compression-runtime integration, see the [runtime guide](docs/compression-runtime.md).
 
 ```bash
 cd /path/to/KVServe
@@ -393,4 +400,4 @@ Apache-2.0
 
 ### Compression runtime API
 
-A transport-independent fixed-profile runtime for external KV caches, with Python/CUDA backends and bounded buffers, is documented in [the runtime guide](docs/compression-runtime.md). vLLM adapters can use it without importing the legacy KVServe connector.
+A transport-independent fixed-profile runtime for external KV caches, with Python/CUDA backends and bounded buffers, is documented in [the runtime guide](docs/compression-runtime.md). Serving-framework adapters can use it without importing the legacy KVServe connector.
