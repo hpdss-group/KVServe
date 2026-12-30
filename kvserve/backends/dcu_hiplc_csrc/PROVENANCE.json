@@ -1,0 +1,19 @@
+{
+  "kind": "store_fp8_e5m2",
+  "upstream_hashes_file": "UPSTREAM_PROVENANCE.json",
+  "current_source_hashes": {
+    "model12-qwen-final-front.hip": "d2f5d9c1037eddb0234157bd12b2870d4ecc03e734e8d3f35b0521912e89c0b4",
+    "model12-qwen-opt75-page-spec.hip": "56337a170167032d4df2dd7590e9df8a0152dafd68e7b3a9870f897b6dbb44fa",
+    "page_control.hip": "71740f6f79f9e635cc77fed3d57e7ce5c29ecbb8c0b72573e8fac1946a8349a2",
+    "page_encode.hip": "535b7e42d441fa2cfaca25cdc92b1f795386d9085ac1559eabc0c5612fb66ccf",
+    "page_restore.hip": "fcff814c3f5046c4c42dd3f5b9d6a355d07841c0bfbcae997ebba69794ab07a8",
+    "qwen-final-front.hip": "7c5b7ad9deea260c766344eaf0012c532e6c458f99c3eecb897a20e7609829b1",
+    "qwen-opt66-native.hip": "ae3372674c27dd6f73b74735ecb12eac59dd83a96fb3ae2e893a36a5d1ed8d98",
+    "qwen-opt67-tuned.hip": "951bbd6a2ba13ca839e620fdf91735901fa78aa6fd38fb1b40786cbc65a4123f",
+    "qwen-opt70-restore.hip": "6022dc4351af495d9a8415ecdc8b9cd9eb8af948a81b4acc8031908de760a0db",
+    "qwen-opt75-page-spec.hip": "da8aeb2be543cde89223da7046daa7a9ddde51f1ac36e7cd7af6c7ff4cd723b3"
+  },
+  "modified_upstream_core": "qwen-opt67-tuned.hip: compile-time PageSide chunk addressing only; default entry unchanged",
+  "shared_fp8_front_source": "kvserve/operators/pd/d256/fused-page-base.hip",
+  "shared_fp8_front_library": "kvserve/native/pd/d256/libqwen-fused-page-base.so"
+}
