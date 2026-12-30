@@ -4,7 +4,11 @@ Implements GPU-accelerated lossless compression using NVIDIA nvCOMP library
 """
 
 import torch
-from nvidia import nvcomp
+
+try:
+    from nvidia import nvcomp
+except ModuleNotFoundError:
+    nvcomp = None
 
 class nvCOMPCodec:
     """
