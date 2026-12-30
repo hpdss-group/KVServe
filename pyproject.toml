@@ -3,16 +3,38 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kvserve_v1"
-version = "0.2.1"
+name = "kvserve"
+version = "0.3.0"
+description = "Pluggable State Compression Runtime & 3D Pareto Benchmark Suite for LLM Serving"
+readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
 dependencies = [
-    "msgpack",
-    "pyzmq",
+    "numpy>=1.24",
 ]
 
+[project.scripts]
+kvserve = "kvserve.cli:main"
+
+[project.entry-points."mooncake.compression.providers"]
+kvserve = "kvserve.adapters.mooncake_pd:create_mooncake_paged_provider"
+kvserve-v1 = "kvserve.adapters.mooncake_pd:create_mooncake_paged_provider"
+kvserve-v2 = "kvserve.adapters.mooncake_pd:create_mooncake_paged_provider"
+kvserve-host = "kvserve.adapters.mooncake_store:create_mooncake_host_provider"
+kvserve-cpu-int4 = "kvserve.adapters.mooncake_store:create_cpu_int4_provider"
+
+[project.entry-points."vllm.kv_connector.compression"]
+kvserve = "kvserve.adapters.vllm_connector:VLLMChunkIOAdapter"
+
+[project.entry-points."sglang.disaggregation.compression"]
+kvserve = "kvserve.adapters.sglang_disagg:SGLangDisaggAdapter"
+
+[project.entry-points."sglang.hicache.compression"]
+kvserve = "kvserve.adapters.sglang_hicache:SGLangHiCacheAdapter"
+
 [project.optional-dependencies]
+plot = ["matplotlib>=3.7"]
+legacy = ["msgpack", "pyzmq"]
 runtime = ["torch>=2.6", "numpy", "ninja>=1.11"]
 runtime-cu12 = ["nvidia-nvcomp-cu12==5.3.0.16"]
 runtime-cu13 = ["nvidia-nvcomp-cu13==5.3.0.16"]
@@ -24,9 +46,9 @@ operators = ["torch>=2.6", "triton>=3.2", "pandas"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["kvserve_v1*"]
+include = ["kvserve*", "kvserve_v1*"]
 
 [tool.setuptools.package-data]
+"kvserve.backends" = ["csrc/*.h", "csrc/*.cpp", "dcu_hiplc_csrc/*.hip", "dcu_hiplc_csrc/*.json"]
 "kvserve_v1.compression.config.duo_config" = ["*.csv"]
-
 "kvserve_v1.compression.runtime" = ["csrc/*.cpp", "csrc/*.cu", "csrc/*.h", "csrc/fused/*.cpp", "csrc/fused/*.cu", "csrc/fused/*.h", "csrc/fused/*.hpp"]

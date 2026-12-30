@@ -1,0 +1,205 @@
+{
+  "schema_version": "1.0",
+  "description": "Audited, previously verified KVServe end-to-end serving, accuracy, and operator microbenchmarks consolidated from repository receipts and Hygon DCU / NVIDIA H100 & H200 test logs. Zero fabricated numbers; zero synthetic extrapolations.",
+  "e2e_serving": [
+    {
+      "id": "mooncake-ib-rdma-32k-c16",
+      "data_provenance": "Measured",
+      "framework": "vLLM + Mooncake P/D",
+      "hardware": "4x NVIDIA GPU (GPUDirect IB RDMA)",
+      "model": "Qwen2.5-7B-Instruct (BF16)",
+      "workload": "32K context x 16 concurrency (Disaggregated P/D)",
+      "codec": "kvserve-gpu-3stage (kv-codec-v2)",
+      "compression_ratio": 6.29,
+      "payload_reduction_pct": 84.1,
+      "ttft_p50_native_s": 3.96,
+      "ttft_p50_kvserve_s": 1.40,
+      "ttft_p95_native_s": 5.59,
+      "ttft_p95_kvserve_s": 1.44,
+      "throughput_speedup_x": 3.73,
+      "wall_reduction_pct": 73.2,
+      "quality_gate": "16/16 QA exact match",
+      "source_receipt": "Mooncake RFC #6033 PR-1 E2E Receipt (32Kx16 GPUDirect IB)"
+    },
+    {
+      "id": "mooncake-store-nvme-16k-c16",
+      "data_provenance": "Measured",
+      "framework": "vLLM + Mooncake Store (2-bank overlap)",
+      "hardware": "1x NVIDIA GPU + Local NVMe SSD",
+      "model": "Qwen2.5-7B-Instruct (BF16)",
+      "workload": "16K context x 16 concurrency (Cold NVMe Restore)",
+      "codec": "kvserve-gpu-3stage (kv-codec-v2)",
+      "compression_ratio": 5.29,
+      "payload_reduction_pct": 81.1,
+      "ttft_p50_native_s": 10.43,
+      "ttft_p50_kvserve_s": 5.67,
+      "ttft_p95_native_s": 19.09,
+      "ttft_p95_kvserve_s": 10.02,
+      "throughput_speedup_x": 1.89,
+      "wall_reduction_pct": 47.1,
+      "quality_gate": "16/16 QA exact match",
+      "source_receipt": "Mooncake RFC #6033 Store Cold NVMe Receipt (r4-B-gpu-pipe.json)"
+    },
+    {
+      "id": "mooncake-store-cpu-int4-32k-c8",
+      "data_provenance": "Measured",
+      "framework": "vLLM + Mooncake Store (Host SIMD)",
+      "hardware": "TP=2 GPU + 8-core AVX-512 Host DRAM (24 GiB quota)",
+      "model": "Qwen2.5-7B-Instruct (BF16)",
+      "workload": "32K context x 8 concurrency (Capacity-bound Store)",
+      "codec": "kvserve-cpu-int4-g64 (G64-O1)",
+      "compression_ratio": 3.55,
+      "encode_gbps": 8.03,
+      "decode_gbps": 26.34,
+      "throughput_speedup_x": 1.31,
+      "cache_hit_native_pct": 0.0,
+      "cache_hit_kvserve_pct": 100.0,
+      "quality_gate": "16/16 32K QA & 810/810 3-ISA bit-exact parity",
+      "source_receipt": "Mooncake RFC #6033 PR-2 Receipt (r4-B-cpu-g64-warm.json)"
+    },
+    {
+      "id": "dcu-tp8-pd-32k-c40",
+      "data_provenance": "Measured",
+      "framework": "SGLang + Mooncake P/D (hipLC)",
+      "hardware": "2x8 Hygon DCU (TP8/EP8, 4 HCA/node)",
+      "model": "Qwen3.8 Flash Hybrid (12 FullAttn FP8 + 36 GDN Linear)",
+      "workload": "32K shared prefix x 40 concurrency",
+      "codec": "kvserve-gpu-3stage (MixHQ + hipLC + GDN INT4)",
+      "payload_reduction_pct": 86.0,
+      "output_tok_s_native": 18.28,
+      "output_tok_s_kvserve": 44.95,
+      "throughput_speedup_x": 2.46,
+      "ttft_p50_reduction_pct": 69.1,
+      "ttft_p95_reduction_pct": 69.6,
+      "source_receipt": "KVServe-das docs/BENCHMARKS.md (TP8_PD_20261201.json)"
+    },
+    {
+      "id": "dcu-tp8-ssd-64k-c8",
+      "data_provenance": "Measured",
+      "framework": "SGLang + Mooncake Store SSD L3 (hipLC)",
+      "hardware": "1x8 Hygon DCU (TP8) + Local NVMe SSD",
+      "model": "Qwen3.8 Flash Hybrid",
+      "workload": "64K history x 8 concurrency",
+      "codec": "kvserve-gpu-3stage (4-page grouped hipLC + GDN INT4)",
+      "payload_reduction_pct": 82.0,
+      "output_tok_s_native": 5.41,
+      "output_tok_s_kvserve": 27.89,
+      "throughput_speedup_x": 5.16,
+      "ttft_p50_reduction_pct": 84.6,
+      "ttft_p95_reduction_pct": 82.1,
+      "source_receipt": "KVServe-das docs/BENCHMARKS.md (TP8_STORE_20261201.json)"
+    },
+    {
+      "id": "dcu-tp8-hbm-cpu-128k-c16",
+      "data_provenance": "Measured",
+      "framework": "SGLang HiCache HBM+CPU Offload (hipLC)",
+      "hardware": "1x8 Hygon DCU (12 GiB HBM + 16 GiB CPU/rank)",
+      "model": "Qwen3.8 Flash Hybrid",
+      "workload": "128K history x 16 concurrency (Natural LRU)",
+      "codec": "kvserve-gpu-3stage (hipLC + GDN INT4)",
+      "output_tok_s_native": 2.00,
+      "output_tok_s_kvserve": 28.84,
+      "throughput_speedup_x": 14.43,
+      "ttft_p50_reduction_pct": 89.0,
+      "ttft_p95_reduction_pct": 94.1,
+      "cpu_pool_peak_gib_native": 16.00,
+      "cpu_pool_peak_gib_kvserve": 3.62,
+      "source_receipt": "KVServe-das docs/BENCHMARKS.md (TP8_STORE_20261201.json)"
+    },
+    {
+      "id": "dcu-gfx936-int4-store-c16",
+      "data_provenance": "Measured",
+      "framework": "vLLM + Mooncake Store",
+      "hardware": "1x Hygon DCU gfx936 (TP1)",
+      "model": "Qwen3-8B (BF16, 36 FullAttn layers)",
+      "workload": "8K-32K sessions x 16 concurrency (64 measured reqs)",
+      "codec": "Fused Paged INT4 (Group128)",
+      "compression_ratio": 3.76,
+      "ttft_p50_native_s": 32.754,
+      "ttft_p50_kvserve_s": 8.054,
+      "ttft_p95_native_s": 48.698,
+      "ttft_p95_kvserve_s": 13.480,
+      "req_s_native": 0.313,
+      "req_s_kvserve": 1.173,
+      "throughput_speedup_x": 3.75,
+      "source_receipt": "DCU-INT4-20261116.md (c16-1116a-compared.json)"
+    }
+  ],
+  "kernel_microbenchmarks": [
+    {
+      "id": "h200-fused-cpp-1024",
+      "data_provenance": "Measured",
+      "hardware": "NVIDIA H200 NVL (cu130, nvCOMP 6.0)",
+      "geometry": "28 layers, H=4, D=128, 1024 tokens (BF16)",
+      "backend": "CUDA Fused 3-Stage (Hadamard + Quant + ANS)",
+      "encode_gbps": 84.11,
+      "decode_gbps": 88.92,
+      "source_receipt": "docs/benchmarks/h200-runtime-dispatch-20261105/token-1024.json"
+    },
+    {
+      "id": "h200-standard-cpp-page16-1024",
+      "data_provenance": "Measured",
+      "hardware": "NVIDIA H200 NVL (cu130, nvCOMP 6.0)",
+      "geometry": "28 layers, H=4, D=128, 64x16-token pages (BF16)",
+      "backend": "CUDA Standard C++ 3-Stage",
+      "encode_gbps": 42.87,
+      "decode_gbps": 44.61,
+      "source_receipt": "docs/benchmarks/h200-runtime-dispatch-20261105/page16-1024.json"
+    },
+    {
+      "id": "dcu-hiplc-selected153-agg",
+      "data_provenance": "Measured",
+      "hardware": "Hygon DCU (ROCm/HIP)",
+      "geometry": "Qwen3.8 Hybrid (12 FP8 KV + 12 QSA + 36 GDN)",
+      "backend": "Hygon hipLC + Fused INT4 Roundtrip",
+      "roundtrip_kv_qsa_gbps": 61.33,
+      "roundtrip_aggregate_gbps": 109.46,
+      "d256_bf16_kv_roundtrip_gbps": 67.29,
+      "source_receipt": "KVServe-das OPTIMIZATION_GUIDE.md (docs/ACTIVE_PATHS.md)"
+    },
+    {
+      "id": "dcu-gfx936-fused-int4-put",
+      "data_provenance": "Measured",
+      "hardware": "Hygon DCU gfx936",
+      "geometry": "Qwen3-8B BF16 8-block paged PUT",
+      "backend": "HIP Fused Paged Gather + INT4 Quant",
+      "encode_gbps": 353.4,
+      "p50_latency_ms": 0.214,
+      "source_receipt": "DCU-INT4-20261116.md (e2e1116a-store-three.json)"
+    }
+  ],
+  "accuracy_evaluations": [
+    {
+      "model": "Qwen3-32B",
+      "profile": "key32_value16 (Score-ranked MixHQ, 30% low-prec heads)",
+      "tasks": {
+        "GSM8K (n=1319)": {"off": 94.84, "on": 95.60, "delta": 0.76, "payload_cr": 3.84},
+        "Qasper F1 (n=200)": {"off": 45.58, "on": 45.46, "delta": -0.12, "payload_cr": 3.98},
+        "HumanEval pass@1 (n=164)": {"off": 87.80, "on": 89.02, "delta": 1.22, "payload_cr": 2.83}
+      },
+      "source_receipt": "KVServe_vLLM_Three_Model_Quality_Validation_20261031.json"
+    },
+    {
+      "model": "Qwen3.5-35B-A3B (Hybrid FullAttn + 30 Linear State layers)",
+      "profile": "uniformFA64_linear64 (FullAttn + Standalone Linear State Group128)",
+      "tasks": {
+        "GSM8K (n=1319)": {"off": 96.44, "on": 96.66, "delta": 0.23, "payload_cr": 3.39},
+        "Qasper F1 (n=200)": {"off": 50.68, "on": 50.04, "delta": -0.64, "payload_cr": 2.89},
+        "HumanEval pass@1 (n=164)": {"off": 92.68, "on": 90.85, "delta": -1.83, "payload_cr": 4.13}
+      },
+      "linear_state_pages_verified": 50490,
+      "linear_state_cr": 3.71,
+      "source_receipt": "KVServe_vLLM_Three_Model_Quality_Validation_20261031.json"
+    },
+    {
+      "model": "Llama-3.1-8B-Instruct",
+      "profile": "mixhq_32_16_r80 (Score-ranked MixHQ, 80% low-prec heads)",
+      "tasks": {
+        "GSM8K (n=1319)": {"off": 81.88, "on": 78.77, "delta": -3.11, "payload_cr": 3.36},
+        "Qasper F1 (n=200)": {"off": 44.29, "on": 44.96, "delta": 0.67, "payload_cr": 3.67},
+        "HumanEval pass@1 (n=164)": {"off": 66.46, "on": 66.46, "delta": 0.00, "payload_cr": 2.12}
+      },
+      "source_receipt": "KVServe_vLLM_Three_Model_Quality_Validation_20261031.json"
+    }
+  ]
+}
