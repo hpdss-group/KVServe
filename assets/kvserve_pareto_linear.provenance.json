@@ -1,0 +1,7 @@
+{
+  "pdf_sha256": "1a98e9fbeed3717193e898455942ed76169a191148f2726a8411c9d87bb2a262",
+  "png_sha256": "8f7f689532492ffab5fda7c51a7aacf72fce6c9175849abf09ab6ad829e639cb",
+  "csv_sha256": "e558d8bad3adecc86101919bc276a802a4deed59b12de1f83bd87de96417da83",
+  "receipt": "kvserve_pareto_linear.receipt.json",
+  "receipt_sha256": "a9ab51dea8128c420127e5938ba6338d6196cab733371d0ab93e7ebfe8bdd19f"
+}

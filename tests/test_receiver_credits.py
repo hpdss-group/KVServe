@@ -7,6 +7,7 @@ import time
 import torch
 import pytest
 
+pytest.importorskip("vllm")
 import kvserve_v1.connector.compressed_kv_connector as connector_module
 from kvserve_v1.connector.compressed_kv_connector import (
     CompressedKVConnector, CompressedKVConnectorMetadata, ReqMeta,

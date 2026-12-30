@@ -12,6 +12,8 @@ from scripts.run_remote_pressure import replica_kv_ports
 
 @pytest.fixture
 def remote_benchmark(monkeypatch):
+    archive = Path(__file__).resolve().parents[1] / "benchmarks" / "artifacts" / "paper_repro"
+    monkeypatch.syspath_prepend(str(archive))
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent))
     return importlib.import_module("test_kvserve_remote")
 
@@ -92,6 +94,7 @@ def test_pressure_tp_channels_are_disjoint():
 
 
 def test_remote_fixed_output_budget(remote_benchmark):
+    pytest.importorskip("vllm")
     params = remote_benchmark._make_params(["hello"], 32, "measured", ignore_eos=True)
     assert params[0].ignore_eos
     assert params[0].max_tokens == 32

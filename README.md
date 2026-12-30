@@ -1,396 +1,145 @@
 # KVServe
 
-[![vLLM V1](https://img.shields.io/badge/vLLM-V1-4b5563)](https://github.com/vllm-project/vllm)
-![KV compression](https://img.shields.io/badge/KV%20compression-9x-2563eb)
-![PD communication](https://img.shields.io/badge/PD%20comm-8x%20faster-16a34a)
-![Latency](https://img.shields.io/badge/E2E%20latency-7.5x%20lower-9333ea)
-![Accuracy](https://img.shields.io/badge/accuracy-preserved-15803d)
-![License](https://img.shields.io/badge/license-Apache--2.0-64748b)
+**Pluggable state compression runtime and 3D Pareto benchmark suite unifying KV caches and hybrid linear-attention states across Mooncake, vLLM, and SGLang.**
 
-**Service-aware KV-cache compression for bandwidth-efficient disaggregated LLM serving.**
+![KVServe 4-Layer Architecture](assets/architecture_4layer.svg)
 
-KVServe is a **vLLM KV connector extension** that reduces KV-cache traffic in disaggregated prefill/decode serving. It plugs into vLLM without forking the runtime, keeps scheduling and KV block management inside vLLM, and only handles KV transfer plus optional compression.
+`import kvserve` finishes in **< 10 ms** with **zero** eager `torch`, `vllm`, `sglang`, or `mooncake` imports. Upstream engines retain 100% buffer lifetime ownership while dispatching GPU paged HBM transfers (`PagedKVCodecProvider`) and host DRAM/NVMe storage (`HostCodecProvider`) over one stateless `Transform -> Quantizer/LowRank -> Packer` core.
 
-## 🔥 News
+## Verified End-to-End & Kernel Gains
 
-- **[2026-08-30]** KVServe now accelerates compression with TileLang fused kernels and supports the LC lossless compression backend. ⚡
-- **[2026-08-18]** Our team presented KVServe at **ACM SIGCOMM 2026** in Denver! Watch the [presentation video](https://www.youtube.com/watch?v=7qpuJ-W4D6w). 🎥
-- **[2026-05-13]** KVServe is now on arXiv! Read the paper here: [arXiv:2605.13734](https://arxiv.org/abs/2605.13734). 🚀
-- **[2026-05-12]** KVServe v1 code has been released, with plug-and-play integration with vLLM. ⚡
-- **[2026-05-11]** KVServe has been accepted by **ACM SIGCOMM 2026**! 🎉
+All metrics below are measured hardware receipts archived in [`presets/verified_benchmarks.json`](presets/verified_benchmarks.json):
 
-KVServe is built around a modular KV compression abstraction:
+| Scenario & Stack | Hardware & Workload | Codec Preset | Compression | Verified System Gain | Quality / Integrity Gate |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Disaggregated P/D** (`vLLM + Mooncake`) | 4x NVIDIA GPU (GPUDirect IB RDMA), Qwen2.5-7B BF16, 32K x 16 | `kvserve-gpu-3stage` | **6.29x** (-84.1% wire bytes) | **3.73x** throughput; P95 TTFT **5.59s -> 1.44s** | 16/16 32K QA exact match |
+| **Hybrid HBM+CPU Offload** (`SGLang HiCache`) | 1x8 Hygon DCU (12G HBM + 16G CPU/rank), Qwen3.8 Hybrid, 128K x 16 | `kvserve-gpu-3stage` (`hipLC` + GDN INT4) | **4.42x** CPU pool (**16.00 -> 3.62 GiB**) | **14.43x** tok/s (**2.00 -> 28.84**); **-94.1%** P95 TTFT | FullAttn FP8 + 36 GDN Linear |
+| **Hybrid NVMe L3 Store** (`SGLang + Mooncake`) | 1x8 Hygon DCU (TP8) + NVMe SSD, Qwen3.8 Hybrid, 64K x 8 | `kvserve-gpu-3stage` (4-page `hipLC`) | **-82.0%** SSD payload | **5.16x** tok/s (**5.41 -> 27.89**); **-84.6%** P50 TTFT | HIP Graph zero-alloc replay |
+| **Hybrid Multi-Node P/D** (`SGLang + Mooncake`) | 2x8 Hygon DCU (TP8/EP8, 4 HCA/node), Qwen3.8 Hybrid, 32K x 40 | `kvserve-gpu-3stage` (`MixHQ` + `hipLC`) | **-86.0%** RDMA payload | **2.46x** tok/s (**18.28 -> 44.95**); **-69.6%** P95 TTFT | Raw-Tail + `L_PD` passthrough |
+| **Cold NVMe Store** (`vLLM + Mooncake Store`) | 1x NVIDIA GPU + Local NVMe, Qwen2.5-7B BF16, 16K x 16 | `kvserve-gpu-3stage` (2-bank overlap) | **5.29x** (-81.1% I/O bytes) | **1.89x** throughput; P95 TTFT **19.09s -> 10.02s** | 16/16 QA exact match |
+| **Capacity-Bound DRAM Store** (`Mooncake Store`) | TP=2 GPU + 8-core AVX-512 Host (24 GiB quota), 32K x 8 | `kvserve-cpu-int4-g64` (`G64-O1`) | **3.55x** | **1.31x** throughput; hit rate **0% -> 100%** (**26.34 GB/s** dec) | 810/810 3-ISA bit-exact parity |
+| **DCU Paged INT4 Store** (`vLLM + Mooncake`) | 1x Hygon DCU `gfx936`, Qwen3-8B BF16, 8K-32K x 16 | Fused Paged INT4 (`Group128`) | **3.76x** (**353.4 GB/s** PUT) | **3.75x** req/s; P50 TTFT **32.75s -> 8.05s** | **0.214 ms** P50 kernel PUT |
 
-```text
-Raw KV Cache  →  Transform  →  Quantizer  →  Codec  →  Compressed KV
-```
+**Kernel & Multi-Model Quality Receipts**:
+- **Operator Throughput**: NVIDIA H200 fused C++ 3-stage reaches **84.11 GB/s** encode and **88.92 GB/s** decode (`cu130`, `nvCOMP 6.0`); Hygon DCU `hipLC` + fused INT4 achieves **109.46 GB/s** aggregate hybrid roundtrip (**67.29 GB/s** on `D=256` BF16 KV); host 8-core AVX-512 `G64-O1` achieves **8.03 GB/s** encode and **26.34 GB/s** batch decode with **0 `libgomp`**.
+- **Accuracy Floor**: On **Qwen3-32B** (`2.83-3.98x` CR), GSM8K shifts `94.84 -> 95.60` (`+0.76`), Qasper F1 `45.58 -> 45.46` (`-0.12`), HumanEval `87.80 -> 89.02` (`+1.22`). On hybrid **Qwen3.5-35B-A3B** (**50,490** verified standalone linear-state pages at **3.71x** CR), GSM8K shifts `96.44 -> 96.66` (`+0.23`) and Qasper F1 `50.68 -> 50.04` (`-0.64`).
 
-This makes KV compression **configurable, extensible, and service-aware**: KVServe can choose different compression profiles based on bandwidth, SLO, and quality budget.
+## Quickstart
 
-```text
-KV COMPRESSION          █████████  up to 10x
-PD COMM TIME            ████████   9x lower
-END-TO-END LATENCY      ███████▌   8.5x lower
-ACCURACY                █████████  preserved
-```
-
-## Where KVServe Helps
-
-KVServe is most useful when KV transfer is on the critical path.
-
-| Scenario | Bandwidth | Communication Path | KVServe Benefit |
-|---|---:|---|---|
-| Distributed edge system | ≤10 Gbps | Robot → robot over wireless | Highest |
-| Remote KV-cache storage | 5–25 Gbps | Remote storage → HBM over Ethernet | High |
-| Cross datacenter / cluster PD serving | 10–100 Gbps | Prefill cluster → decode cluster over Ethernet | High |
-| Cross node PD serving | 50–200+ Gbps | Prefill node → decode node over RoCE / InfiniBand | Medium |
-
-When bandwidth is tight, KVServe uses stronger compression to reduce transfer time.
-When bandwidth is abundant, KVServe can select lighter compression or disable compression to avoid unnecessary overhead.
-
-## Key Features
-
-- **Plug into vLLM**: use `kv_connector_module_path`, no vLLM fork required.
-- **Compress only KV traffic**: vLLM keeps native scheduling and KV block management.
-- **Service-aware selection**: choose compression profiles based on bandwidth, SLO, and quality budget.
-- **Modular compression pipeline**: configure Transform / Quantizer / Codec independently.
-- **Support PD + TP**: validated for two-engine PD and homogeneous tensor parallelism.
-
-## Installation
-
-Use an environment that already has a compatible vLLM installation, then install KVServe from the repository root:
+Install the zero-framework core (`numpy` only; C++17 SIMD auto-compiles on first host INT4 call):
 
 ```bash
-cd /path/to/KVServe
 pip install -e .
-pip install -r requirements.txt
 ```
 
-### Optional TileLang fused kernels
-
-The fused path combines the Hadamard transform and quantization. Install its
-additional Python dependencies in the same environment as vLLM:
-
-```bash
-pip install -e '.[fused]'
-```
-
-The extra installs TileLang 0.1.9 and SciPy. TileLang requires a CUDA-enabled
-Linux environment and a compatible CUDA toolkit for JIT compilation. The
-first request compiles kernels; warm up before measuring throughput.
-
-Select `quantizer_config.impl="tilelang_fused"`. The current implementation
-supports `axis_key="channel"`, `axis_value="token"`, `quant_type="minmax"`,
-and `split_type="head"` or `"layer"`. Unsupported combinations raise an error.
-The fused operator always includes Hadamard. If an existing pipeline has a
-Hadamard `transformer` stage, KVServe removes it and preserves its seed;
-conflicting explicit transformer and quantizer seeds raise an error.
-
-### Optional LC lossless backend
-
-LC requires the [LC-framework](https://github.com/burtscher/LC-framework),
-`nvcc`, and a shared library built for your GPU architecture. Build it on
-each deployment machine, using `sm_120` for RTX PRO 6000 Blackwell or `sm_90`
-for H100:
-
-```bash
-git clone https://github.com/burtscher/LC-framework.git
-python scripts/build_lc_runtime.py \
-  --lc-dir LC-framework --output-dir build/lc_runtime \
-  --arch sm_120 --algorithm "TUPL8_1 BIT_8 RZE_2"
-export KVSERVE_LC_META_PATH="$PWD/build/lc_runtime/lc_runtime_meta.json"
-python scripts/test_lc_runtime_codec.py
-```
-
-Use `codec_config.codec_type="lc"` and
-`codec_config.lc_algorithm="TUPL8_1 BIT_8 RZE_2"`. LC has no additional Python
-package requirement beyond the base environment; nvCOMP/CuPy are only imported
-when the nvCOMP backend is selected. The runtime metadata records local library
-paths, so it must be built or configured separately on producer and consumer.
-Old LC libraries must be rebuilt for runtime ABI 2, which passes the PyTorch
-CUDA stream explicitly and validates decoded byte counts.
-
-### Optional GPU bit packing
-
-Install `pip install -e '.[bitpack]'`, then select
-`codec_config={"codec_type": "bitpack", "bitpack_bits": 4}`. This codec uses
-Triton on the current PyTorch CUDA stream; nvCOMP and LC are not required.
-It preserves bounded **uint8 symbols** exactly, with a 16-byte format header.
-For 6 or 12 quantization levels, use at least 3 or 4 bits, respectively. With
-mixed precision, choose a width covering the largest symbol from every K/V
-section in the payload. The existing quantizer may emit its configured maximum
-value inclusively: a maximum of 8 therefore requires 4 bits, not 3.
-
-Both endpoints must use the same width. The default is 8 bits, which accepts
-all byte values. Invalid configuration or shape/length is rejected; symbols
-outside the configured range or a mismatched header trigger an asynchronous
-CUDA assertion rather than silent truncation. Check the quantizer's alphabet
-before deployment: a device assertion invalidates that process's CUDA context.
-Bit packing is lossless; a preceding quantizer still introduces its own loss.
-It trades entropy coding's smaller payload for lower codec overhead, and is
-available in the modular component library. The fixed-profile Mooncake runtime
-continues to accept ANS only.
-
-Four example profiles are provided in `configs/compression/`: `fused_top_lc.json`,
-`fused_top_nvcomp.json`, `original_top_lc.json`, and `original_top_nvcomp.json`.
-For a two-GPU fused + LC smoke test:
-
-```bash
-KVSERVE_LOAD_TIMEOUT_S=180 python tests/test_kvserve.py --mode tilelang_lc \
-  --model /path/to/model --prefill-gpu 0 --decode-gpu 1 \
-  --warmup-requests 2 --num-requests 4 --max-tokens 8
-```
-
-Both engines must use matching code and compression profiles. The default
-compression mode continues to use the original quantizer and nvCOMP.
-
-### Optional DCT, Haar and centered codebook operators
-
-Install `pip install -e '.[operators]'` to use signed DCT-II, Haar random
-orthogonal rotations, and calibration-free centered Lloyd–Max quantization.
-These components compose through the existing modular pipeline and run on GPU;
-they do not change the default profile or the fixed-profile Mooncake runtime.
-See the [operator guide](docs/pluggable-operators.md) for configuration,
-auxiliary-byte costs and supported boundaries.
-
-### Transport backpressure and benchmarks
-
-Synchronous sending remains the default. Set `KVSERVE_ASYNC_SEND=1` to allow
-transfers to overlap scheduler steps, and set `KVSERVE_MAX_INFLIGHT_BYTES` to
-bound queued producer payloads. Receiver staging uses vLLM's `kv_buffer_size`.
-A single oversized payload is admitted when the staging buffer is empty;
-one additional scheduled payload may exceed the budget to prevent starvation.
-Credit is released after KV injection completes. A full receiver returns a
-retry response so future-step requests cannot block a currently needed transfer.
-This control protocol and auxiliary-tensor packing require matching producer
-and consumer versions.
-
-`KVSERVE_LOAD_TIMEOUT_S` defaults to 60 seconds. Allow a longer timeout for
-first-use TileLang compilation, for example `KVSERVE_LOAD_TIMEOUT_S=180`.
-Missing or failed KV transfers stop inference rather than silently producing
-outputs with missing cache data.
-
-Use `scripts/bench_codec_throughput.py` for compression-stage measurements,
-`scripts/bench_tp2_codec_components.py` for local TP-shard component measurements,
-and `tests/test_kvserve_remote.py` for coordinated prefill/decode runs. Component
-TP-shard measurements do not replace a full distributed TP=2 inference test.
-The serving benchmarks exclude warmup and report measured request throughput;
-the transfer-time estimates from the codec benchmark are theoretical.
-
-`scripts/bench_accelerated_stages.py` measures the current CUDA runtime's
-per-layer FWHT and quantization kernels plus preallocated nvCOMP ANS. Capture
-or provide a BF16 KV fixture and reuse it on both systems. An AMD port can
-provide the adapter described in the benchmark documentation. GPU event and
-synchronized wall times are reported separately.
-
-```bash
-python scripts/capture_kv_fixture.py --model /path/to/model --text input.txt \
-  --tokens 8192 --output kv.pt
-python scripts/bench_accelerated_stages.py --input kv.pt --tokens 1024 \
-  --save-symbols symbols.pt --output nvidia.json
-```
-
-For an optional Humming comparison on NVIDIA, install `humming-kernels`
-separately and run `scripts/bench_hadamard_compare.py` with the same fixture.
-The H100 results and limitations are documented below.
-
-The default runtime transform uses the fused native BF16 Hadamard kernel on
-both main and worker threads. `scripts/bench_default_hadamard.py` compares its
-Python and C++ per-layer calls on the same fixture and supports a throughput
-threshold via `--minimum-gb-s`. See the
-[runtime documentation](docs/compression-runtime.md) for build requirements.
-The [H100 fused-Hadamard results](docs/benchmarks/h100-fused-hadamard-20261030.md)
-include correctness checks, GPU timing and synchronized wall timing.
-
-Pass `--symbols-input symbols.pt` on the other platform to measure its codec
-on identical bytes. The benchmark excludes gather/sign, scatter and transport;
-it is not a full serving benchmark. The
-[benchmark notes and H100 results](docs/benchmarks/h100-accelerated-real-kv-20261029.md)
-describe the adapter contract, measurement boundaries and reproducible settings. The older
-`bench_compression_stages.py` measures legacy components and is not an
-accelerated-runtime comparison.
-
-If you do not install in editable mode, set `PYTHONPATH` before running tests:
-
-```bash
-cd /path/to/KVServe
-export PYTHONPATH="$(pwd)"
-```
-
-## External vLLM Connector
-
-KVServe can be used as an out-of-tree vLLM V1 connector. Install this package in the same Python environment as vLLM, then configure vLLM with:
+### 4-Line Standalone Python API
 
 ```python
-KVTransferConfig(
-    kv_connector="CompressedKVConnector",
-    kv_connector_module_path="kvserve_v1.connector.compressed_kv_connector",
-    kv_role="kv_producer",  # or "kv_consumer"
-    kv_rank=0,              # 0 for producer, 1 for consumer
-    kv_parallel_size=2,
-    kv_ip="decode-node-ip",
-    kv_port=25010,
-    kv_connector_extra_config={"compression": None},
+import numpy as np, kvserve
+spec = kvserve.StateSpec.for_kv((128, 4, 128), dtype="fp16", component="k")
+frame = kvserve.load_codec("kvserve-cpu-int4-g64").encode(np.ones((128, 4, 128), dtype="<f2"), spec=spec)
+restored = np.frombuffer(kvserve.load_codec("kvserve-cpu-int4-g64").decode(frame, spec=spec), dtype="<f2").reshape(spec.shape)
+```
+
+### Zero-Alloc 16-Slot Host Store Wave & Hybrid Layer Routing
+
+```python
+import numpy as np, kvserve
+
+# 1. Zero-allocation 16-slot Store batch decode with per-slot CRC32 fault isolation
+host_prov = kvserve.HostCodecProvider("kvserve-cpu-int4-g64", threads=4)
+kv_spec = kvserve.StateSpec.for_kv((32, 4, 128), dtype="fp16", component="v")
+pages = [np.full((32, 4, 128), i * 0.1, dtype="<f2") for i in range(16)]
+frames = host_prov.encode_batch(pages, specs=[kv_spec] * 16)
+dsts = [bytearray(kv_spec.nbytes) for _ in range(16)]
+statuses = host_prov.decode_into_batch(frames, dsts, specs=[kv_spec] * 16)
+assert all(ok and nbytes == kv_spec.nbytes for ok, nbytes, _ in statuses)
+
+# 2. Hybrid model routing: Full-Attention KV -> SIMD INT4 | Linear State -> Standalone SVD
+router = kvserve.HybridLayerRouter(
+    full_kv_codec="kvserve-cpu-int4-g64",
+    linear_state_codec="linear-state-lowrank",
+    full_attention_layers={3, 7, 11},
 )
+state_spec = kvserve.StateSpec.for_linear_state(num_heads=8, d_k=64, d_v=64, dtype="fp32", layer_id=5)
+state_frame = router.encode(np.eye(64, dtype="<f4")[None].repeat(8, axis=0), state_spec)
+state_rec = np.frombuffer(router.decode(state_frame, state_spec), dtype="<f4").reshape(8, 64, 64)
 ```
 
-See `examples/external_connector_config.py` for a copyable producer/consumer configuration helper.
+### Upstream Inference Engine Configuration
 
-For homogeneous TP, use the same tensor parallel size on prefill and decode. KVServe opens one rank-to-rank channel per TP rank:
-
-```text
-kv_port + tp_rank
-```
-
-`transfer_id` is the stable wire key for one logical request. In production, it should be generated once by the router or request admission layer, then passed to both prefill and decode through `SamplingParams.extra_args`. The connector cannot safely invent matching IDs independently on two different engines.
-
-## Choose a Compression Mode
-
-KVServe supports three compression modes. **Controller mode** is an online
-selection prototype that chooses among offline-profiled candidates under
-bandwidth, SLO, and quality constraints. The controller uses an analytical
-cost model, a lightweight bandit, and optional runtime bandwidth estimates.
-
-For quick experiments, use the built-in
-**default mode**. For research or deployment-specific tuning, pass a custom
-pipeline.
-
-```python
-kv_connector_extra_config={"compression": "default"}
-```
-
-**Controller mode** requires an offline-generated profile library. See the
-[online controller guide](docs/online-controller.md) for library generation,
-feedback semantics, safety fallbacks, and a CPU-only demonstration:
-
-```python
-kv_connector_extra_config={
-    "compression": {
-        "mode": "controller",
-        "library_path": "/path/to/profiles.json",
-        "service_config": {
-            "slo_ms": 200.0,
-            "accuracy_requirement": 0.92,
-        },
-    }
-}
-```
-
-**Custom mode** directly defines the ordered compression pipeline. The connector
-still receives vLLM-managed KV blocks; the pipeline only transforms the
-extracted KV payload before transport.
-
-```python
-kv_connector_extra_config={
-    "compression": {
-        "enabled": True,
-        "pipeline": ["quantizer", "codec"],
-        "quantizer_config": {
-            "model_name": "Qwen2.5-7B-Instruct",
-            "hybrid_ratio": 0.3,
-            "high_key_max_value": 16,
-            "high_value_max_value": 16,
-            "low_key_max_value": 12,
-            "low_value_max_value": 12,
-            "axis_key": "channel",
-            "axis_value": "token",
-            "split_type": "head",
-        },
-        "codec_config": {
-            "codec_type": "nvcomp",
-            "nvcomp_algorithm": "ANS",
-            "data_type": "|u1",
-        },
-        "min_compress_size": 1024,
-    }
-}
-```
-
-Add a transform stage when your profile needs one:
-
-```python
-"compression": {
-    "enabled": True,
-    "pipeline": ["transformer", "quantizer", "codec"],
-    "transformer_config": {"transform_type": "hadamard", "seed": 0x3333},
-    "quantizer_config": {...},
-    "codec_config": {...},
-}
-```
-
-Built-in stages:
-
-- `transformer`: `KVServeTransformer`, currently Hadamard transform.
-- `quantizer`: `KVServeQuantizer`, hybrid head/layer precision quantization.
-- `codec`: `KVServeCodec`, nvCOMP, LC, or GPU bit packing of bounded uint8 symbols.
-
-### Build Your Own Compression Component
-
-KVServe allows new transformer, quantizer, or codec implementations without
-touching vLLM scheduling or KV block allocation. Custom components should follow
-the same KV shape contract and be selected inside
-`KVCompressionAdapter._build_manager()`.
-
-See `examples/README.md` for the minimal custom quantizer example and wiring
-snippet.
-
-## Testing
-
-All commands below should be run from the repository root. Override the model path with `--model /path/to/model` when the default path is not available.
-
-Baseline PD separation:
+KVServe registers with Mooncake, vLLM, and SGLang via `pyproject.toml` `entry_points` (**zero overhead** when disabled):
 
 ```bash
-python tests/test_pd_prefill_decode.py --model /path/to/model
+# vLLM Disaggregated P/D or Mooncake Connector (vLLM PR #61085 / Mooncake RFC #6033)
+vllm serve Qwen/Qwen2.5-7B-Instruct --kv-transfer-config '{
+  "kv_connector": "MooncakeConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "compression": {"enabled": true, "preset": "kvserve-gpu-3stage", "slot_count": 4, "banks": 2, "l_pd_min_tokens": 32}
+  }
+}'
 ```
 
-KVServe test without compression:
+### Hardware Break-Even Diagnostic & 3D Pareto CLI
 
 ```bash
-python tests/test_kvserve.py --mode none --model /path/to/model
-python tests/test_kvserve.py --mode none --model /path/to/model \
-  --lmeval-task wikitext --num-requests 20
+python -m kvserve.cli list-codecs
+python -m kvserve.cli verify-codec --preset all
+python -m kvserve.cli doctor --threads 4
+python -m kvserve.cli bench --arch gqa --tokens 256 --repeats 3
 ```
 
-KVServe test with compression:
+## Built-In Algorithm Zoo & 3D Pareto Frontier
 
-```bash
-python tests/test_kvserve.py --mode custom --model /path/to/model
-python tests/test_kvserve.py --mode default --model /path/to/model
-```
+![KVServe 3D Pareto Frontier](assets/kvserve_pareto_gqa.png)
 
-Controller mode with a profile library:
+Every frame carries a 64-byte self-describing `MCKVHDR1` (host) or `MCSG` (paged inline) header with IEEE CRC32 integrity. Standalone `linear_state` codecs compress single recurrent matrices $S \in \mathbb{R}^{H \times D_k \times D_v}$ directly without cross-checkpoint anchor state machines:
 
-```bash
-python tests/test_kvserve.py --mode controller --model /path/to/model \
-  --library-path /path/to/profiles.json
-```
+| Preset ID | Category | Domain | Stateless 3-Stage Pipeline (`Transform -> Quant / LowRank -> Packer`) | Target State Kinds |
+| :--- | :--- | :--- | :--- | :--- |
+| `kvserve-gpu-3stage` | Production | Device + Host | `Signed FWHT -> Axis-Aware MixHQ INT4 -> ANS / hipLC / Zlib` | `paged_kv`, `contiguous_kv`, `linear_state` |
+| `kvserve-cpu-int4-g64` | Production | Host SIMD | `None -> Group64 Asym-INT4 + 1 Exact Outlier (G64-O1) -> SIMD BitPack` | `paged_kv`, `contiguous_kv`, `linear_state` |
+| `fp8-e4m3-pack` | Production | Device + Host | `None -> Tensor-Scaled FP8 E4M3FN -> Contiguous BytePack` | `paged_kv`, `contiguous_kv`, `linear_state` |
+| `passthrough` | Production | Device + Host | `None -> None -> Lossless 64B-Framed Raw Span (CRC32 + L_PD Guard)` | `paged_kv`, `contiguous_kv`, `linear_state` |
+| `kivi-asym-int4` | Academic KV | Device + Host | `ChannelTranspose(K) -> Per-Channel K / Per-Token V INT4 -> BitPack` | `paged_kv`, `contiguous_kv`, `linear_state` |
+| `hadamard-int4-g64` | Academic KV | Device + Host | `Rademacher Signed FWHT -> Group64 Asym-INT4 -> BitPack` | `paged_kv`, `contiguous_kv`, `linear_state` |
+| `streaming-delta-int4` | Academic KV | Host | `Window-8 Anchored TokenDelta -> Group64 Asym-INT4 -> Entropy` | `paged_kv`, `contiguous_kv`, `linear_state` |
+| `linear-state-lowrank` | Linear State | Device + Host | `HeadMatrixView -> WEAVE Single-State Truncated SVD (r=24) -> FP16 (U, V)` | `linear_state` ($S \in \mathbb{R}^{H \times D_k \times D_v}$) |
+| `linear-state-int4-g64` | Linear State | Device + Host | `Rademacher Signed FWHT -> Group64 Asym-INT4 -> BitPack` | `linear_state` (GDN / Mamba2 / Kimi-Linear) |
 
-`--lmeval-task` requires `lm-eval` and a locally available dataset cache unless `--online` is passed.
+## Upstream Ecosystem & Hardware Support Matrix
 
-## Citation
+| Upstream Integration | Target PR / RFC | Physical Contract | Adapter Module & Entry-Point |
+| :--- | :--- | :--- | :--- |
+| **Mooncake Transfer Engine (P/D)** | Mooncake RFC `#6033` / PR `#6766` | `PagedKVCodecProvider` | `kvserve.adapters.mooncake_pd` (`mooncake.compression.providers`) |
+| **Mooncake Store (DRAM / NVMe)** | Mooncake RFC `#6033` / PR `#6767` | `HostCodecProvider` (16-slot wave) | `kvserve.adapters.mooncake_store` (`__mc_codec__/` + `alternatives`) |
+| **vLLM KV Connector v1** | vLLM RFC `#59538` / PR `#61085` | `PagedKVCodecProvider` (`ChunkIO`) | `kvserve.adapters.vllm_connector` (`vllm.kv_connector.compression`) |
+| **SGLang Disaggregated P/D** | SGLang PR `#48590` | `PagedKVCodecProvider` (`V3` session) | `kvserve.adapters.sglang_disagg` (`sglang.disaggregation.compression`) |
+| **SGLang HiCache & LMCache** | SGLang PR `#39740` / LMCache `#4498` | `HostCodecProvider` + `HybridLayerRouter` | `kvserve.adapters.sglang_hicache` (`KV` + `MAMBA` pools) |
 
-If you find KVServe useful for your research, please consider citing our paper:
+| Hardware Backend | Kernel Implementation | Threading / Graph Guarantee | Load Policy |
+| :--- | :--- | :--- | :--- |
+| **NVIDIA GPU** (H100 / H200 / A100) | CUDA C++ Fused 3-Stage + TileLang + `nvCOMP` ANS | 2-Bank async stream overlap, CUDA Graph fixed-addr safe | Lazy on `bind_kv_caches` |
+| **Hygon DCU** (`gfx936` / ROCm) | `hipLC` (`LC67` 4-page grouped lossless) + Fused Paged INT4 | HIP Graph capture safe, page-locked batched H2D | Lazy via `ctypes.CDLL` |
+| **x86_64 & ARM64 Host CPU** | C++17 `AVX-512` / `AVX2` / `ARM NEON` / `Scalar` (`G64-O1`) | Cross-ISA bit-exact, `std::thread` condvar pool (**0 `libgomp`**) | Auto-built & cached on first call |
+
+## Documentation & Engineering Deep-Dives
+
+- **[Deep Architecture & Wire Framing Specification](docs/architecture.md)** — Dual-path memory contracts, byte-exact 64B `MCKVHDR1` & `MCSG` layouts, 2-Bank / 16-Slot async pipelines, CUDA/HIP Graph safety, and KV + Linear State isomorphism.
+- **[Adding a New Compression Algorithm in 15 Minutes](docs/adding_an_algorithm.md)** — End-to-end plugin tutorial from `@kvserve.register_codec` to `verify-codec` and 3D Pareto plotting (`examples/custom_codec_plugin.py`).
+- **[Upstream ABI & Migration Map](docs/upstream_abi_map.md)** — Exact hook signatures for Mooncake, vLLM, and SGLang plus legacy `kvserve_v1` compatibility shims.
+- **[Blog 1: Dual-Path Contracts & Hybrid State Unification](docs/blogs/01_dual_path_hybrid_state_architecture.md)** — Why P/D RDMA and tiered storage need distinct memory planes, and unifying KV with Qwen3.5/Qwen3.8/Kimi-Linear states.
+- **[Blog 2: Defeating Negative Optimization via 3D Pareto Co-Design](docs/blogs/02_defeating_negative_optimization_3d_pareto.md)** — Break-even bandwidth $B^*$, eliminating `libgomp` spin storms, DCU batched H2D, and `Raw-Tail` / `L_PD` guards.
+
+## Citation & License
 
 ```bibtex
-@article{liu2026kvserve,
-  title={KVServe: Service-Aware KV Cache Compression for Communication-Efficient Disaggregated LLM Serving},
-  author={Liu, Zedong and Ma, Xinyang and Luo, Dejun and Zhao, Hairui and Lu, Bing and Huang, Wenjing and Gu, Yida and Liu, Xingchen and Wei, Zheng and Liu, Jinyang and others},
-  journal={arXiv preprint arXiv:2605.13734},
-  year={2026}
+@inproceedings{kvserve2026sigcomm,
+  title     = {KVServe: Real-Time Network-Aware Adaptive KV Cache Compression and Transfer for Distributed LLM Serving},
+  booktitle = {Proceedings of the ACM SIGCOMM 2026 Conference},
+  year      = {2026}
 }
 ```
 
-## Notes
-
-- KVServe expects the PD orchestration layer to attach a stable `transfer_id` to each logical request. This is handled by the KVServe test; external integrations should do the same in their router or request admission layer.
-- Homogeneous TP is supported when prefill and decode use the same TP size.
-- The ZMQ/NCCL control plane should run on trusted network interfaces only.
-
-## License
-
-Apache-2.0
-
-### Compression runtime API
-
-A transport-independent fixed-profile runtime for external KV caches, with Python/CUDA backends and bounded buffers, is documented in [the runtime guide](docs/compression-runtime.md). vLLM adapters can use it without importing the legacy KVServe connector.
+Released under the Apache License 2.0 ([`LICENSE`](LICENSE)).

@@ -2,9 +2,10 @@
 
 from concurrent.futures import ThreadPoolExecutor
 
-import msgpack
 import pytest
-import torch
+
+msgpack = pytest.importorskip("msgpack")
+torch = pytest.importorskip("torch")
 
 pytest.importorskip("triton")
 from kvserve_v1.compression.codec import KVServeCodec
