@@ -123,7 +123,7 @@ def test_markdown_python_code_blocks_execute_cleanly(doc_path: Path) -> None:
             if python == sys.executable:
                 pytest.importorskip("vllm")
             subprocess.run(
-                [python, "-c", code + "\nassert prefill.kv_rank == 0 and decode.kv_rank == 1"],
+                [python, "-c", code + "\nassert prefill.is_kv_producer and decode.is_kv_consumer"],
                 cwd=REPO_ROOT, env=_clean_subprocess_env(), check=True, timeout=90,
             )
             continue

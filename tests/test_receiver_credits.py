@@ -72,3 +72,18 @@ def test_one_scheduled_overflow_unblocks_next_decode_step():
     transport.release_received("future", 100)
     assert transport._recv_reserved_bytes == 0
     assert transport._priority_request is None
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_transfer_address_and_buffer_compatibility(monkeypatch, legacy):
+    import kvserve_v1.transport.nccl_transport as transport
+
+    monkeypatch.setattr(transport, "NcclTransport", lambda **kwargs: kwargs)
+    fields = {"kv_ip": "192.0.2.3", "kv_buffer_size": 123456}
+    cfg = SimpleNamespace(is_kv_producer=True, kv_port=25010,
+                          kv_connector_extra_config={} if legacy else fields,
+                          **(fields if legacy else {}))
+    args = CompressedKVConnector._build_transport(cfg)
+    assert args["host"] == fields["kv_ip"]
+    assert args["port"] == 25010
+    assert args["recv_buffer_size"] == fields["kv_buffer_size"]

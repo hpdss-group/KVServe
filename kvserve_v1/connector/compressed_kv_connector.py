@@ -53,6 +53,13 @@ except ValueError:
 _DEFAULT_MAX_NCCL_CHUNK_BYTES = 512 * 1024 * 1024
 
 
+def _recv_capacity(cfg) -> int:
+    size = getattr(cfg, "kv_buffer_size", None)
+    if size is None:
+        size = cfg.kv_connector_extra_config.get("kv_buffer_size", 1_000_000_000)
+    return max(1, int(size))
+
+
 def _sorted_rids(rids: list[str] | set[str]) -> list[str]:
     return sorted(rids)
 
@@ -146,7 +153,7 @@ class CompressedKVConnector(KVConnectorBase_V1):
             os.environ.get("KVSERVE_ASYNC_SEND", "0").strip().lower()
             in {"1", "true", "yes", "on"}
         )
-        configured_buffer_bytes = max(1, int(cfg.kv_buffer_size))
+        configured_buffer_bytes = _recv_capacity(cfg)
         try:
             self._max_inflight_bytes = int(
                 os.environ.get(
@@ -711,9 +718,9 @@ class CompressedKVConnector(KVConnectorBase_V1):
         from kvserve_v1.transport.nccl_transport import NcclTransport
         return NcclTransport(
             is_sender=cfg.is_kv_producer,
-            host=cfg.kv_ip,
+            host=getattr(cfg, "kv_ip", None) or cfg.kv_connector_extra_config.get("kv_ip", "127.0.0.1"),
             port=cfg.kv_port,
             local_rank=local_rank,
             channel_rank=channel_rank,
-            recv_buffer_size=max(1, int(cfg.kv_buffer_size)),
+            recv_buffer_size=_recv_capacity(cfg),
         )
