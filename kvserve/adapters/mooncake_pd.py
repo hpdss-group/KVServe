@@ -1,4 +1,4 @@
-"""Mooncake Transfer Engine P/D Adapter (~130 lines, zero overhead when disabled).
+"""Mooncake Transfer Engine P/D Adapter (fused multi-chunk batch + Tier-Through export/import).
 
 Aligned with Mooncake RFC #6033 (`mooncake.compression.pd_session`, `PD_PROTOCOL_VERSION = 3`).
 Registered under `mooncake.compression.providers` entry-point without importing Mooncake.
@@ -16,7 +16,7 @@ from ..core.errors import (
     UnsupportedCapabilityError,
 )
 from ..core.spec import BufferSpan, ExecutionRole
-from ..providers.paged import PagedKVCodecProvider
+from ..providers.paged import CompressedChunkResult, PagedChunkPlan, PagedKVCodecProvider
 
 PD_PROTOCOL_VERSION = 3
 
@@ -146,6 +146,28 @@ class MooncakePDAdapter:
                     raise ValueError("Non-zero RDMA span requires valid pointers")
                 blocks.append((src, dst, length))
         return blocks
+
+    def compress_batch(
+        self,
+        plans: Sequence[PagedChunkPlan],
+        *,
+        synchronize: bool = True,
+    ) -> list[CompressedChunkResult]:
+        """Fused multi-chunk / K+V batch dispatch via `PagedKVCodecProvider.encode_layers_batch`."""
+        return self.provider.encode_layers_batch(plans, synchronize=synchronize)
+
+    def decompress_batch(
+        self,
+        plans: Sequence[PagedChunkPlan],
+        lengths_list: Sequence[tuple[int, ...]],
+        descriptors: Sequence[bytes],
+        *,
+        synchronize: bool = False,
+    ) -> list[Any]:
+        """Fused multi-chunk / K+V batch decode via `PagedKVCodecProvider.decode_layers_batch`."""
+        return self.provider.decode_layers_batch(
+            plans, lengths_list, descriptors, synchronize=synchronize
+        )
 
     def close(self) -> None:
         self.provider.shutdown()

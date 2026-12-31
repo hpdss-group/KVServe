@@ -1,9 +1,10 @@
-"""SGLang HiCache & LMCache Tiered Storage Adapter (~155 lines, zero overhead when disabled).
+"""SGLang HiCache & LMCache Tiered Storage Adapter (fused multi-layer wave + Tier-Through).
 
 Aligned with SGLang #39740 (`HiCacheStorage` v1/v2 `PoolTransfer` covering `PoolName.KV` and
 `PoolName.MAMBA` hybrid recurrent states) and LMCache #4498.
 Routes KV pages and standalone Linear-Attention Recurrent States through `HybridLayerRouter`
-and `HostCodecProvider` zero-copy `encode_into` / `decode_into_batch`.
+and `HostCodecProvider` fused `encode_layers_batch` / `decode_layers_batch`, plus Compress-Once
+Tier-Through (`put_preencoded` / `batch_put_preencoded` / `get_raw`).
 """
 
 from __future__ import annotations
@@ -13,8 +14,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..core.registry import HybridLayerRouter
-from ..core.spec import StateSpec, canonical_dtype, coerce_host_view, writable_bytes_view
-from ..providers.host import HostCodecProvider
+from ..core.spec import StateSpec, coerce_host_view, writable_bytes_view
+from ..providers.host import HostCodecProvider, is_preencoded_frame
 
 
 @dataclass(frozen=True)
@@ -65,10 +66,12 @@ class SGLangHiCacheAdapter:
             return self.state_provider
         return self.kv_provider
 
+    def _logical_key(self, key: str, pool_name: str = "kv") -> str:
+        return key if pool_name == "kv" else f"{key}.{pool_name}"
+
     def _physical_keys(self, key: str, pool_name: str = "kv") -> tuple[str, ...]:
         prov = self._provider_for_pool(pool_name)
-        logical = key if pool_name == "kv" else f"{key}.{pool_name}"
-        return prov.candidate_storage_keys(logical)
+        return prov.candidate_storage_keys(self._logical_key(key, pool_name))
 
     def _store_get(self, phys_key: str) -> bytes | None:
         if isinstance(self._store, dict):
@@ -112,7 +115,6 @@ class SGLangHiCacheAdapter:
             t_keys = getattr(tr, "keys", None) or keys
             if "trailing" in policy:
                 tail_n = max(1, len(t_keys))
-                # Find longest prefix <= usable whose trailing state exists
                 best = 0
                 for plen in range(usable, 0, -1):
                     if all(
@@ -131,6 +133,40 @@ class SGLangHiCacheAdapter:
                     extra_hits[pname] = h
         return HiCacheTransferResult(usable, extra_hits)
 
+    def put_preencoded(
+        self,
+        key: str,
+        frame: bytes | bytearray | memoryview,
+        *,
+        pool_name: str = "kv",
+    ) -> bool:
+        """Compress-Once, Tier-Through: validate `MCKVHDR1` frame and persist zero-recompress."""
+        prov = self._provider_for_pool(pool_name)
+        _, fmt = prov.validate_preencoded_frame(frame)
+        phys_key = prov.storage_key(self._logical_key(key, pool_name), format_override=fmt)
+        return self._store_put(phys_key, frame if isinstance(frame, bytes) else bytes(frame))
+
+    def batch_put_preencoded(
+        self,
+        keys: Sequence[str],
+        frames: Sequence[bytes | bytearray | memoryview],
+        *,
+        pool_name: str = "kv",
+    ) -> bool:
+        if len(keys) != len(frames):
+            raise ValueError("keys and frames length must match")
+        return all(
+            self.put_preencoded(k, f, pool_name=pool_name)
+            for k, f in zip(keys, frames, strict=True)
+        )
+
+    def get_raw(self, key: str, *, pool_name: str = "kv") -> bytes | None:
+        """Fetch raw `MCKVHDR1` frame without CPU decode (for direct GPU restore)."""
+        return next(
+            (val for pk in self._physical_keys(key, pool_name) if (val := self._store_get(pk)) is not None),
+            None,
+        )
+
     def set(
         self,
         key: str,
@@ -138,7 +174,10 @@ class SGLangHiCacheAdapter:
         *,
         pool_name: str = "kv",
         spec: StateSpec | None = None,
+        passthrough_preencoded: bool = False,
     ) -> bool:
+        if passthrough_preencoded and is_preencoded_frame(value):
+            return self.put_preencoded(key, value, pool_name=pool_name)
         prov = self._provider_for_pool(pool_name)
         is_state = str(pool_name).lower() in ("mamba", "linear", "state", "gdn")
         view = coerce_host_view(
@@ -147,7 +186,7 @@ class SGLangHiCacheAdapter:
             component="state" if is_state else "k",
         )
         frame = prov.encode(view, spec=view.spec)
-        primary_key = self._physical_keys(key, pool_name)[0]
+        primary_key = prov.storage_key(self._logical_key(key, pool_name))
         return self._store_put(primary_key, frame)
 
     def get(
@@ -159,15 +198,16 @@ class SGLangHiCacheAdapter:
         spec: StateSpec | None = None,
     ) -> Any:
         prov = self._provider_for_pool(pool_name)
-        frame = next(
-            (val for pk in self._physical_keys(key, pool_name) if (val := self._store_get(pk)) is not None),
-            None,
-        )
+        frame = self.get_raw(key, pool_name=pool_name)
         if frame is None:
             return None
         if target_location is None:
             return prov.decode(frame, spec=spec)
-        prov.decode_into(frame, writable_bytes_view(target_location), spec=spec)
+        dev = getattr(target_location, "device", None)
+        if dev is not None and getattr(dev, "type", "cpu") == "cuda":
+            prov.decode_into(frame, target_location, spec=spec)
+        else:
+            prov.decode_into(frame, writable_bytes_view(target_location), spec=spec)
         return target_location
 
     def batch_set(
@@ -177,11 +217,39 @@ class SGLangHiCacheAdapter:
         *,
         pool_name: str = "kv",
         specs: Sequence[StateSpec | None] | None = None,
+        passthrough_preencoded: bool = False,
     ) -> bool:
-        return all(
-            self.set(k, v, pool_name=pool_name, spec=None if specs is None else specs[i])
+        """Fused multi-page / multi-layer wave encode via `HostCodecProvider.encode_layers_batch`."""
+        if len(keys) != len(values):
+            raise ValueError("keys and values length must match")
+        if not keys:
+            return True
+        if passthrough_preencoded and all(is_preencoded_frame(v) for v in values):
+            return self.batch_put_preencoded(keys, values, pool_name=pool_name)
+
+        prov = self._provider_for_pool(pool_name)
+        is_state = str(pool_name).lower() in ("mamba", "linear", "state", "gdn")
+        views = [
+            v
+            if (passthrough_preencoded and is_preencoded_frame(v))
+            else coerce_host_view(
+                v,
+                spec=None if specs is None else specs[i],
+                component="state" if is_state else ("v" if k.lower().endswith(("/v", ":v", "_v", ".v")) else "k"),
+            )
             for i, (k, v) in enumerate(zip(keys, values, strict=True))
-        )
+        ]
+        frames = prov.encode_layers_batch(views, passthrough_preencoded=passthrough_preencoded)
+        assert isinstance(frames, list)
+        ok_all = True
+        for k, v, frm in zip(keys, values, frames, strict=True):
+            if passthrough_preencoded and is_preencoded_frame(v):
+                _, fmt = prov.validate_preencoded_frame(frm)  # type: ignore[arg-type]
+                pk = prov.storage_key(self._logical_key(k, pool_name), format_override=fmt)
+            else:
+                pk = prov.storage_key(self._logical_key(k, pool_name))
+            ok_all = self._store_put(pk, frm) and ok_all  # type: ignore[arg-type]
+        return ok_all
 
     def batch_get(
         self,
@@ -191,25 +259,23 @@ class SGLangHiCacheAdapter:
         pool_name: str = "kv",
         specs: Sequence[StateSpec | None] | None = None,
     ) -> list[bool]:
-        """16-slot batch decode directly into SGLang HostKVCache page buffers."""
+        """Fused multi-page / multi-layer batch decode directly into SGLang HostKVCache buffers."""
         prov = self._provider_for_pool(pool_name)
         found_idx: list[int] = []
         frames: list[bytes] = []
-        dsts: list[memoryview] = []
+        dsts: list[Any] = []
         f_specs: list[StateSpec | None] = []
         ok_flags = [False] * len(keys)
         for i, (k, dst) in enumerate(zip(keys, target_locations, strict=True)):
-            frm = next(
-                (val for pk in self._physical_keys(k, pool_name) if (val := self._store_get(pk)) is not None),
-                None,
-            )
+            frm = self.get_raw(k, pool_name=pool_name)
             if frm is not None:
                 found_idx.append(i)
                 frames.append(frm)
-                dsts.append(writable_bytes_view(dst))
+                dev = getattr(dst, "device", None)
+                dsts.append(dst if (dev is not None and getattr(dev, "type", "cpu") == "cuda") else writable_bytes_view(dst))
                 f_specs.append(None if specs is None else specs[i])
         if found_idx:
-            res = prov.decode_into_batch(frames, dsts, specs=f_specs)
+            res = prov.decode_layers_batch(frames, dsts, specs=f_specs)
             for idx, (ok, _, _) in zip(found_idx, res, strict=True):
                 ok_flags[idx] = ok
         return ok_flags

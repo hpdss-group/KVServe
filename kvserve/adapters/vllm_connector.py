@@ -1,4 +1,4 @@
-"""vLLM KV Connector v1 Compression Adapter (~120 lines, zero overhead when disabled).
+"""vLLM KV Connector v1 Compression Adapter (fused multi-chunk batch + zero overhead when disabled).
 
 Aligned with vLLM RFC #59538 / PR #61085 (`vllm.distributed.kv_transfer.kv_connector.v1.compression.ChunkIO`).
 Requires ZERO `import vllm` at module load or runtime.
@@ -6,6 +6,7 @@ Requires ZERO `import vllm` at module load or runtime.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,6 +53,7 @@ class VLLMChunkIOAdapter:
         chunk_tokens: int = 256,
         logical_blocks_per_chunk: int | None = None,
         l_pd_min_tokens: int = 32,
+        wire_version: int = 2,
     ) -> None:
         self.provider = provider or PagedKVCodecProvider(
             preset=preset,
@@ -60,6 +62,7 @@ class VLLMChunkIOAdapter:
             chunk_tokens=chunk_tokens,
             logical_blocks_per_chunk=logical_blocks_per_chunk,
             l_pd_min_tokens=l_pd_min_tokens,
+            wire_version=wire_version,
         )
 
     @classmethod
@@ -84,6 +87,7 @@ class VLLMChunkIOAdapter:
             chunk_tokens=int(comp.get("chunk_tokens", 256)),
             logical_blocks_per_chunk=lblocks,
             l_pd_min_tokens=int(comp.get("l_pd_min_tokens", 32)),
+            wire_version=int(comp.get("wire_version", 2)),
         )
 
     @property
@@ -125,10 +129,28 @@ class VLLMChunkIOAdapter:
         res = self.provider.compress(plan)
         return VLLMCompressedChunk(res.buffers, res.descriptor, res.event)
 
+    def compress_batch(
+        self, plans: Sequence[PagedChunkPlan], *, synchronize: bool = True
+    ) -> list[VLLMCompressedChunk]:
+        results = self.provider.encode_layers_batch(plans, synchronize=synchronize)
+        return [VLLMCompressedChunk(r.buffers, r.descriptor, r.event) for r in results]
+
     def decompress(
         self, plan: PagedChunkPlan, lengths: tuple[int, ...], descriptor: bytes
     ) -> Any:
         return self.provider.decompress(plan, lengths, descriptor, synchronize=False)
+
+    def decompress_batch(
+        self,
+        plans: Sequence[PagedChunkPlan],
+        lengths_list: Sequence[tuple[int, ...]],
+        descriptors: Sequence[bytes],
+        *,
+        synchronize: bool = False,
+    ) -> list[Any]:
+        return self.provider.decode_layers_batch(
+            plans, lengths_list, descriptors, synchronize=synchronize
+        )
 
     def shutdown(self) -> None:
         self.provider.shutdown()

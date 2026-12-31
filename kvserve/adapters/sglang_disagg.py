@@ -1,12 +1,13 @@
-"""SGLang Disaggregated P/D Adapter (~135 lines, zero overhead when disabled).
+"""SGLang Disaggregated P/D Adapter (fused multi-chunk batch + zero overhead when disabled).
 
 Aligned with SGLang PR #48590 (`sglang.srt.disaggregation.mooncake` & `kvserve_runtime.py`).
 Supports early arena reservation prior to KV sizing, `KVSERVE_READY_V3` / `KVSERVE_ACK_V3`
-control envelopes, and Raw-Tail / short-prefill (`L_PD`) passthrough.
+control envelopes, fused multi-chunk batch dispatch, and Raw-Tail / short-prefill (`L_PD`) passthrough.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,7 @@ class SGLangDisaggAdapter:
         slot_count: int = 4,
         chunk_tokens: int = 256,
         l_pd_min_tokens: int = 32,
+        wire_version: int = 2,
         provider: PagedKVCodecProvider | None = None,
     ) -> None:
         if mode not in ("prefill", "decode", "both"):
@@ -64,6 +66,7 @@ class SGLangDisaggAdapter:
             banks=2,
             chunk_tokens=chunk_tokens,
             l_pd_min_tokens=l_pd_min_tokens,
+            wire_version=wire_version,
         )
         self._pd = MooncakePDAdapter(
             self.provider,
@@ -124,6 +127,19 @@ class SGLangDisaggAdapter:
         plan = self.provider.plan_chunk(slot_id, [page_ids], part, {0: valid_tokens})
         return self.provider.compress(plan)
 
+    def encode_chunks_batch(
+        self,
+        chunk_specs: Sequence[tuple[int, list[int], int, int]],
+        *,
+        synchronize: bool = True,
+    ) -> list[CompressedChunkResult]:
+        """Fused multi-chunk / K+V wave `(slot_id, page_ids, part, valid_tokens)`."""
+        plans = [
+            self.provider.plan_chunk(sid, [pids], part, {0: vtok})
+            for sid, pids, part, vtok in chunk_specs
+        ]
+        return self.provider.encode_layers_batch(plans, synchronize=synchronize)
+
     def restore_chunk(
         self,
         slot_id: int,
@@ -135,6 +151,20 @@ class SGLangDisaggAdapter:
     ) -> Any:
         plan = self.provider.plan_chunk(slot_id, [page_ids], part, {0: valid_tokens})
         return self.provider.decompress(plan, lengths, descriptor, synchronize=True)
+
+    def restore_chunks_batch(
+        self,
+        chunk_specs: Sequence[tuple[int, list[int], int, int, tuple[int, ...], bytes]],
+        *,
+        synchronize: bool = True,
+    ) -> list[Any]:
+        plans = [
+            self.provider.plan_chunk(sid, [pids], part, {0: vtok})
+            for sid, pids, part, vtok, _, _ in chunk_specs
+        ]
+        lengths_list = [lens for _, _, _, _, lens, _ in chunk_specs]
+        descs = [desc for _, _, _, _, _, desc in chunk_specs]
+        return self.provider.decode_layers_batch(plans, lengths_list, descs, synchronize=synchronize)
 
     def close(self) -> None:
         self._pd.close()

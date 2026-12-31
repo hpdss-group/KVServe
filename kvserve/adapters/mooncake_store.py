@@ -1,6 +1,7 @@
-"""Mooncake Store Adapter (~145 lines, 16-slot batch + 2-bank async prefetch overlap).
+"""Mooncake Store Adapter (fused multi-layer batch dispatch + 2-bank async prefetch + Tier-Through).
 
 Aligned with Mooncake RFC #6033 (`HostStoreAdapter` & `__mc_codec__/` namespacing + `alternatives` fallback).
+Supports Compress-Once, Tier-Through (`put_preencoded` / `passthrough_preencoded=True` & `get_raw_batch`).
 """
 
 from __future__ import annotations
@@ -9,9 +10,9 @@ from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
-from ..core.errors import BatchItemResult, CapacityExceededError, CompressionError
+from ..core.errors import BatchItemResult, CompressionError
 from ..core.spec import StateSpec, coerce_host_view, writable_bytes_view
-from ..providers.host import HostCodecProvider
+from ..providers.host import HostCodecProvider, is_preencoded_frame
 
 DEFAULT_WAVE_SLOTS = 16
 
@@ -27,7 +28,7 @@ def create_cpu_int4_provider(**kwargs: Any) -> HostCodecProvider:
 
 
 class MooncakeStoreAdapter:
-    """Ultra-thin Mooncake Store compression bridge with 16-slot wave & 2-bank I/O overlap."""
+    """Ultra-thin Mooncake Store compression bridge with fused multi-layer wave & Tier-Through."""
 
     def __init__(
         self,
@@ -49,19 +50,34 @@ class MooncakeStoreAdapter:
             self._io_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvs-store-io")
         return self._io_pool
 
-    def storage_key(self, logical_key: str) -> str:
-        return self.provider.storage_key(logical_key)
+    def storage_key(self, logical_key: str, *, format_override: str | None = None) -> str:
+        return self.provider.storage_key(logical_key, format_override=format_override)
+
+    def _candidate_formats(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for fmt in (
+            self.provider.format_id(),
+            *getattr(self.provider, "_tier_through_formats", ()),
+            *self.provider.alternatives,
+        ):
+            if fmt and fmt not in seen:
+                seen.append(fmt)
+        return tuple(seen)
 
     def batch_is_exist(self, keys: Sequence[str]) -> list[int]:
-        """Check primary `__mc_codec__/<format_id>/<key>` then fallback to `alternatives`."""
+        """Check primary `__mc_codec__/<format_id>/<key>`, tier-through formats, then `alternatives`."""
         if not keys:
             return []
         exist_fn = getattr(self.store, "batch_is_exist", None)
         if not callable(exist_fn):
-            return [1 if self.store.exists(self.storage_key(k)) else 0 for k in keys]
+            out: list[int] = []
+            for k in keys:
+                hit = any(self.store.exists(pk) for pk in self.provider.candidate_storage_keys(k))
+                out.append(1 if hit else 0)
+            return out
         results = [0] * len(keys)
         pending = list(range(len(keys)))
-        for fmt in (self.provider.format_id(), *self.provider.alternatives):
+        for fmt in self._candidate_formats():
             if not pending:
                 break
             phys = [self.provider.storage_key(keys[i], format_override=fmt) for i in pending]
@@ -77,45 +93,33 @@ class MooncakeStoreAdapter:
             pending = still_missing
         return results
 
-    def put_batch(
+    def _write_physical_waves(
         self,
         keys: Sequence[str],
-        values: Sequence[Any],
+        phys_keys: Sequence[str],
+        payloads: Sequence[bytes | memoryview],
         *,
-        specs: Sequence[StateSpec | Any | None] | None = None,
-        tensor_specs: Sequence[StateSpec | Any | None] | None = None,
         replicate_config: Any = None,
         per_item_fallback: bool = True,
     ) -> list[BatchItemResult]:
-        if len(keys) != len(values):
-            raise ValueError("keys and values length must match")
-        if not keys:
-            return []
-        eff_specs = specs if specs is not None else tensor_specs
-        if eff_specs is None and getattr(getattr(self.provider, "_codec", None), "key_channel_major", False):
-            coerced_vals = [
-                coerce_host_view(
-                    v,
-                    component="v" if k.lower().endswith(("/v", ":v", "_v", ".v")) else "k",
-                )
-                for k, v in zip(keys, values, strict=True)
-            ]
-            payloads = self.provider.encode_batch(coerced_vals)
-        else:
-            payloads = self.provider.encode_batch(values, specs=eff_specs)
-        phys = [self.storage_key(k) for k in keys]
         batch_put = getattr(self.store, "put_batch", None) or getattr(self.store, "batch_put", None)
         out: list[BatchItemResult] = []
         for s in range(0, len(keys), self.wave_slots):
             e = min(len(keys), s + self.wave_slots)
             if callable(batch_put):
                 rc = (
-                    batch_put(phys[s:e], payloads[s:e])
+                    batch_put(list(phys_keys[s:e]), list(payloads[s:e]))
                     if replicate_config is None
-                    else batch_put(phys[s:e], payloads[s:e], replicate_config)
+                    else batch_put(list(phys_keys[s:e]), list(payloads[s:e]), replicate_config)
                 )
-                if per_item_fallback and (e - s) > 1 and isinstance(rc, int) and rc != 0 and hasattr(self.store, "put"):
-                    for k, pk, p in zip(keys[s:e], phys[s:e], payloads[s:e], strict=True):
+                if (
+                    per_item_fallback
+                    and (e - s) > 1
+                    and isinstance(rc, int)
+                    and rc != 0
+                    and hasattr(self.store, "put")
+                ):
+                    for k, pk, p in zip(keys[s:e], phys_keys[s:e], payloads[s:e], strict=True):
                         irc = (
                             self.store.put(pk, p)
                             if replicate_config is None
@@ -127,7 +131,7 @@ class MooncakeStoreAdapter:
                 for k, code in zip(keys[s:e], rcs, strict=True):
                     out.append(BatchItemResult(k, ok=(code == 0), bytes_read=0))
             else:
-                for k, pk, p in zip(keys[s:e], phys[s:e], payloads[s:e], strict=True):
+                for k, pk, p in zip(keys[s:e], phys_keys[s:e], payloads[s:e], strict=True):
                     rc = (
                         self.store.put(pk, p)
                         if replicate_config is None
@@ -136,20 +140,105 @@ class MooncakeStoreAdapter:
                     out.append(BatchItemResult(k, ok=(rc in (0, True, None))))
         return out
 
+    def put_preencoded(
+        self,
+        keys: Sequence[str],
+        frames: Sequence[bytes | bytearray | memoryview],
+        *,
+        replicate_config: Any = None,
+        per_item_fallback: bool = True,
+    ) -> list[BatchItemResult]:
+        """Compress-Once, Tier-Through: validate `MCKVHDR1` frames and store opaque blocks (0 re-encode)."""
+        if len(keys) != len(frames):
+            raise ValueError("keys and frames length must match")
+        if not keys:
+            return []
+        phys_keys: list[str] = []
+        payloads: list[bytes] = []
+        for k, frm in zip(keys, frames, strict=True):
+            _, fmt = self.provider.validate_preencoded_frame(frm)
+            phys_keys.append(self.provider.storage_key(k, format_override=fmt))
+            payloads.append(frm if isinstance(frm, bytes) else bytes(frm))
+        return self._write_physical_waves(
+            keys,
+            phys_keys,
+            payloads,
+            replicate_config=replicate_config,
+            per_item_fallback=per_item_fallback,
+        )
+
+    def put_batch(
+        self,
+        keys: Sequence[str],
+        values: Sequence[Any],
+        *,
+        specs: Sequence[StateSpec | Any | None] | None = None,
+        tensor_specs: Sequence[StateSpec | Any | None] | None = None,
+        replicate_config: Any = None,
+        per_item_fallback: bool = True,
+        passthrough_preencoded: bool = False,
+    ) -> list[BatchItemResult]:
+        if len(keys) != len(values):
+            raise ValueError("keys and values length must match")
+        if not keys:
+            return []
+        if passthrough_preencoded and all(is_preencoded_frame(v) for v in values):
+            return self.put_preencoded(
+                keys,
+                values,
+                replicate_config=replicate_config,
+                per_item_fallback=per_item_fallback,
+            )
+
+        eff_specs = specs if specs is not None else tensor_specs
+        if eff_specs is None and getattr(getattr(self.provider, "_codec", None), "key_channel_major", False):
+            coerced_vals = [
+                v
+                if (passthrough_preencoded and is_preencoded_frame(v))
+                else coerce_host_view(
+                    v,
+                    component="v" if k.lower().endswith(("/v", ":v", "_v", ".v")) else "k",
+                )
+                for k, v in zip(keys, values, strict=True)
+            ]
+            payloads = self.provider.encode_layers_batch(
+                coerced_vals, passthrough_preencoded=passthrough_preencoded
+            )
+        else:
+            payloads = self.provider.encode_layers_batch(
+                values, specs=eff_specs, passthrough_preencoded=passthrough_preencoded
+            )
+        assert isinstance(payloads, list)
+        phys: list[str] = []
+        for k, v, p in zip(keys, values, payloads, strict=True):
+            if passthrough_preencoded and is_preencoded_frame(v):
+                _, fmt = self.provider.validate_preencoded_frame(p)  # type: ignore[arg-type]
+                phys.append(self.provider.storage_key(k, format_override=fmt))
+            else:
+                phys.append(self.storage_key(k))
+        return self._write_physical_waves(
+            keys,
+            phys,
+            payloads,  # type: ignore[arg-type]
+            replicate_config=replicate_config,
+            per_item_fallback=per_item_fallback,
+        )
+
     def _fetch_wave(self, logical_keys: Sequence[str]) -> list[bytes | memoryview | None]:
-        """Fetch compressed frames from Store with graceful `alternatives` fallback."""
+        """Fetch compressed frames from Store across primary, tier-through, and `alternatives`."""
         batch_get = (
             getattr(self.store, "batch_get_buffer", None)
             or getattr(self.store, "get_batch", None)
             or getattr(self.store, "batch_get", None)
         )
-        primary_phys = [self.storage_key(k) for k in logical_keys]
+        fmts = self._candidate_formats()
+        primary_phys = [self.provider.storage_key(k, format_override=fmts[0]) for k in logical_keys]
         frames: list[Any] = (
             list(batch_get(primary_phys))
             if callable(batch_get)
             else [self.store.get(pk) for pk in primary_phys]
         )
-        for alt in self.provider.alternatives:
+        for alt in fmts[1:]:
             miss = [i for i, f in enumerate(frames) if f is None or len(f) == 0]
             if not miss:
                 break
@@ -164,6 +253,16 @@ class MooncakeStoreAdapter:
                     frames[idx] = val
         return frames
 
+    def get_raw_batch(self, keys: Sequence[str]) -> list[bytes | memoryview | None]:
+        """Fetch opaque `MCKVHDR1` compact frames without CPU decompression (for direct GPU restore)."""
+        if not keys:
+            return []
+        out: list[bytes | memoryview | None] = []
+        for s in range(0, len(keys), self.wave_slots):
+            e = min(len(keys), s + self.wave_slots)
+            out.extend(self._fetch_wave(keys[s:e]))
+        return out
+
     def get_batch(
         self,
         keys: Sequence[str],
@@ -174,7 +273,7 @@ class MooncakeStoreAdapter:
         max_output: int | None = None,
         strict: bool = False,
     ) -> tuple[BatchItemResult, ...]:
-        """2-bank double-buffered Store fetch + 16-slot SIMD `decode_into_batch` overlap."""
+        """2-bank double-buffered Store fetch + fused `decode_layers_batch` overlap."""
         if not keys:
             return ()
         eff_specs = specs if specs is not None else tensor_specs
@@ -225,17 +324,22 @@ class MooncakeStoreAdapter:
             target = None if dsts is None else dsts[off + i]
             if target is not None:
                 try:
-                    dst_mv = writable_bytes_view(target)
-                    if max_output is not None:
-                        if max_output < 0:
-                            raise ValueError("max_output must be non-negative")
-                        dst_mv = dst_mv[:max_output]
+                    dev = getattr(target, "device", None)
+                    if dev is not None and getattr(dev, "type", "cpu") == "cuda":
+                        dst_arg: Any = target
+                    else:
+                        dst_mv = writable_bytes_view(target)
+                        if max_output is not None:
+                            if max_output < 0:
+                                raise ValueError("max_output must be non-negative")
+                            dst_mv = dst_mv[:max_output]
+                        dst_arg = dst_mv
                 except Exception as exc:
                     wave_out[i] = BatchItemResult(key, ok=False, error=exc.with_traceback(None))
                     continue
                 b_idx.append(i)
                 b_frm.append(frm)
-                b_dst.append(dst_mv)
+                b_dst.append(dst_arg)
                 b_sp.append(sp)
             else:
                 try:
@@ -245,7 +349,7 @@ class MooncakeStoreAdapter:
                     wave_out[i] = BatchItemResult(key, ok=False, error=exc.with_traceback(None))
 
         if b_idx:
-            batch_res = self.provider.decode_into_batch(b_frm, b_dst, specs=b_sp)
+            batch_res = self.provider.decode_layers_batch(b_frm, b_dst, specs=b_sp)
             for pos, (ok, written, err) in zip(b_idx, batch_res, strict=True):
                 wave_out[pos] = BatchItemResult(skeys[pos], ok=ok, bytes_read=written, error=err)
         return [r for r in wave_out if r is not None]

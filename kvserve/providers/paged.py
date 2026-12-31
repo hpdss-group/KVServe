@@ -26,8 +26,20 @@ from ..core.errors import (
     QuarantinedSlotError,
     UnsupportedCapabilityError,
 )
-from ..core.header import FrameHeader, PagedStoreManifest, normalize_component
-from ..core.registry import load_codec
+from collections.abc import Sequence
+
+from ..backends.cpu_simd import fast_crc32
+from ..core.header import (
+    FLAG_CRC32_PRESENT,
+    FLAG_HAS_RAW_TAIL,
+    FRAME_HEADER_BYTES,
+    MANIFEST_HEADER_BYTES,
+    FrameHeader,
+    PagedStoreManifest,
+    codec_tag,
+    normalize_component,
+)
+from ..core.registry import codec_id_for_tag, load_codec
 from ..core.spec import (
     BufferSpan,
     CodecCapabilities,
@@ -36,6 +48,7 @@ from ..core.spec import (
     canonical_dtype,
     element_nbytes,
 )
+from .pinned_pool import PinnedRingBufferPool
 
 KV_CODEC_FORMAT_ID = "kv-codec-v2"
 
@@ -107,18 +120,25 @@ class _HostPinnedScratchSlot:
 
 
 class _CudaScratchSlot:
-    """Fixed-address 3-segment CUDA device scratchpad honoring `memory_domain == 'device'` when nvCOMP is absent."""
+    """Fixed-address 3-segment CUDA device scratchpad staged via recycled `PinnedRingBufferPool`."""
 
     is_cuda = True
 
-    def __init__(self, codec_cap: int, aux_cap: int, tail_cap: int, device: Any) -> None:
+    def __init__(
+        self,
+        codec_cap: int,
+        aux_cap: int,
+        tail_cap: int,
+        device: Any,
+        pinned_pool: PinnedRingBufferPool,
+    ) -> None:
         import torch
 
         self.device = device
+        self.pinned_pool = pinned_pool
         self.codec_tensor = torch.empty(max(64, codec_cap), dtype=torch.uint8, device=device)
         self.aux_tensor = torch.empty(max(64, aux_cap), dtype=torch.uint8, device=device)
         self.tail_tensor = torch.empty(max(64, tail_cap), dtype=torch.uint8, device=device)
-        self.host_stage = bytearray(max(64, codec_cap))
         self.codec_cap = codec_cap
         self.aux_cap = aux_cap
         self.tail_cap = tail_cap
@@ -136,32 +156,16 @@ class _CudaScratchSlot:
         )
 
     def read_codec(self, nbytes: int) -> bytes:
-        if nbytes <= 0:
-            return b""
-        return bytes(self.codec_tensor[:nbytes].detach().cpu().numpy().tobytes())
+        return self.pinned_pool.copy_device_to_bytes(self.codec_tensor, nbytes)
 
     def write_codec(self, data: bytes | memoryview) -> None:
-        import numpy as np
-        import torch
-
-        mv = memoryview(data).cast("B")
-        if mv.nbytes > 0:
-            arr = np.frombuffer(mv, dtype=np.uint8)
-            self.codec_tensor[: mv.nbytes].copy_(torch.from_numpy(arr.copy()))
+        self.pinned_pool.copy_host_into_device(data, self.codec_tensor)
 
     def read_tail(self, nbytes: int) -> bytes:
-        if nbytes <= 0:
-            return b""
-        return bytes(self.tail_tensor[:nbytes].detach().cpu().numpy().tobytes())
+        return self.pinned_pool.copy_device_to_bytes(self.tail_tensor, nbytes)
 
     def write_tail(self, data: bytes | memoryview) -> None:
-        import numpy as np
-        import torch
-
-        mv = memoryview(data).cast("B")
-        if mv.nbytes > 0:
-            arr = np.frombuffer(mv, dtype=np.uint8)
-            self.tail_tensor[: mv.nbytes].copy_(torch.from_numpy(arr.copy()))
+        self.pinned_pool.copy_host_into_device(data, self.tail_tensor)
 
 
 class _CompletionEvent:
@@ -205,6 +209,7 @@ class PagedKVCodecProvider:
         threads: int = 2,
         layout: str = "auto",
         page_size: int | None = None,
+        wire_version: int = 2,
     ) -> None:
         if slot_count not in (1, 2, 4, 8, 16):
             raise ValueError("PagedKVCodecProvider supports 1, 2, 4, 8, or 16 slots")
@@ -237,6 +242,7 @@ class PagedKVCodecProvider:
             group_size=group_size,
             l_pd_min_tokens=0,  # Paged provider manages L_PD passthrough at frame level
             threads=threads,
+            **({"wire_version": wire_version} if wire_version != 2 else {}),
         )
         self._alt_passthrough = load_codec("passthrough")
         self._kv_caches: dict[str, tuple[Any, Any]] = {}
@@ -252,6 +258,8 @@ class PagedKVCodecProvider:
         self._bank_locks = [threading.Lock() for _ in range(banks)]
         self._wire_profile: str | None = None
         self._alt_profile: str | None = None
+        self._pinned_pool: PinnedRingBufferPool | None = None
+        self._threads = max(1, int(threads))
 
     @property
     def wire_profile(self) -> str:
@@ -513,7 +521,8 @@ class PagedKVCodecProvider:
         if self._logical_blocks_per_chunk is not None:
             self.chunk_tokens = self._logical_blocks_per_chunk * self._page_size
 
-        self._dtype = canonical_dtype(k_pool.dtype)
+        # NumPy represents raw BF16 words as uint16 in portable paged pools.
+        self._dtype = "bf16" if str(k_pool.dtype) == "uint16" else canonical_dtype(k_pool.dtype)
         self._elem_bytes = element_nbytes(self._dtype)
 
         # Auto-wire native GPU 3-Stage runtime (`nvcomp 6.0` ANS + CUDA C++ FWHT) when eligible
@@ -532,9 +541,15 @@ class PagedKVCodecProvider:
 
         dev = getattr(k_pool, "device", None)
         is_cuda_pool = dev is not None and getattr(dev, "type", "cpu") == "cuda"
+        ring_cap = max(4096, codec_cap, tail_cap)
+        self._pinned_pool = PinnedRingBufferPool(
+            ring_cap,
+            ring_size=max(4, self._configured_slots * self.banks),
+            prefer_cuda_pinned=is_cuda_pool,
+        )
         if is_cuda_pool:
             self._portable_slots = [
-                _CudaScratchSlot(codec_cap, aux_cap, tail_cap, dev)
+                _CudaScratchSlot(codec_cap, aux_cap, tail_cap, dev, self._pinned_pool)
                 for _ in range(self._configured_slots)
             ]
         else:
@@ -701,18 +716,19 @@ class PagedKVCodecProvider:
                 aux_addr, _ = output_bank[1]
                 tail_addr = 0
                 if slot.is_cuda:
-                    stage_mv = memoryview(bytearray(codec_cap))
-                    codec_bytes = active_codec.encode_into(body_arr, stage_mv, spec=body_spec)
-                    cudart = ctypes.CDLL("libcudart.so")
-                    c_src = (ctypes.c_char * codec_bytes).from_buffer(stage_mv[:codec_bytes])
-                    rc = cudart.cudaMemcpy(
-                        ctypes.c_void_p(codec_addr),
-                        ctypes.c_void_p(ctypes.addressof(c_src)),
-                        ctypes.c_size_t(codec_bytes),
-                        ctypes.c_int(1),  # cudaMemcpyHostToDevice
-                    )
-                    if rc != 0:
-                        raise RuntimeError(f"cudaMemcpy HostToDevice failed: {rc}")
+                    assert isinstance(slot, _CudaScratchSlot)
+                    with slot.pinned_pool.checkout(codec_cap) as ring_slot:
+                        stage_mv = ring_slot.view(codec_cap)
+                        codec_bytes = active_codec.encode_into(body_arr, stage_mv, spec=body_spec)
+                        cudart = ctypes.CDLL("libcudart.so")
+                        rc = cudart.cudaMemcpy(
+                            ctypes.c_void_p(codec_addr),
+                            ctypes.c_void_p(ring_slot.addr),
+                            ctypes.c_size_t(codec_bytes),
+                            ctypes.c_int(1),  # cudaMemcpyHostToDevice
+                        )
+                        if rc != 0:
+                            raise RuntimeError(f"cudaMemcpy HostToDevice failed: {rc}")
                 else:
                     codec_mv = memoryview((ctypes.c_ubyte * codec_cap).from_address(codec_addr)).cast("B")
                     codec_bytes = active_codec.encode_into(body_arr, codec_mv, spec=body_spec)
@@ -722,9 +738,15 @@ class PagedKVCodecProvider:
                 tail_addr = slot.tail_addr
                 if slot.is_cuda:
                     assert isinstance(slot, _CudaScratchSlot)
-                    stage_mv = memoryview(slot.host_stage)[:codec_cap]
-                    codec_bytes = active_codec.encode_into(body_arr, stage_mv, spec=body_spec)
-                    slot.write_codec(stage_mv[:codec_bytes])
+                    with slot.pinned_pool.checkout(codec_cap) as ring_slot:
+                        stage_mv = ring_slot.view(codec_cap)
+                        codec_bytes = active_codec.encode_into(body_arr, stage_mv, spec=body_spec)
+                        if ring_slot.torch_tensor is not None:
+                            slot.codec_tensor[:codec_bytes].copy_(ring_slot.torch_tensor[:codec_bytes], non_blocking=False)
+                        else:
+                            import torch
+
+                            slot.codec_tensor[:codec_bytes].copy_(torch.frombuffer(stage_mv[:codec_bytes], dtype=torch.uint8))
                 else:
                     assert isinstance(slot, _HostPinnedScratchSlot)
                     codec_mv = memoryview(slot.codec_buf).cast("B")[:codec_cap]
@@ -889,6 +911,270 @@ class PagedKVCodecProvider:
     def quarantine_slot(self, slot_id: int) -> None:
         if self.runtime is None and 0 <= slot_id < len(self._portable_slots):
             self._portable_slots[slot_id].quarantined = True
+
+    @property
+    def pinned_pool(self) -> PinnedRingBufferPool:
+        if self._pinned_pool is None:
+            self._pinned_pool = PinnedRingBufferPool(
+                4 * 1024 * 1024,
+                ring_size=max(4, self._configured_slots * self.banks),
+                prefer_cuda_pinned=True,
+            )
+        return self._pinned_pool
+
+    def ensure_pinned_pool(self, min_slot_bytes: int) -> PinnedRingBufferPool:
+        need = max(64, int(min_slot_bytes))
+        if self._pinned_pool is None or self._pinned_pool.slot_bytes < need:
+            self._pinned_pool = PinnedRingBufferPool(
+                need,
+                ring_size=max(4, self._configured_slots * self.banks),
+                prefer_cuda_pinned=True,
+            )
+        return self._pinned_pool
+
+    def encode_layers_batch(
+        self,
+        plans: Sequence[PagedChunkPlan],
+        *,
+        output_banks: Sequence[tuple[BufferSpan, BufferSpan] | None] | None = None,
+        synchronize: bool = True,
+    ) -> list[CompressedChunkResult]:
+        """Fused multi-chunk / K+V batch dispatch with single end-of-wave synchronization fence."""
+        if not plans:
+            return []
+        if len({p.slot_id for p in plans}) != len(plans):
+            raise ValueError("Concurrent plans must use distinct slots")
+        if output_banks is not None and len(output_banks) != len(plans):
+            raise ValueError("output_banks length must match plans length")
+        results: list[CompressedChunkResult] = []
+        for i, pl in enumerate(plans):
+            bank = None if output_banks is None else output_banks[i]
+            results.append(self.compress(pl, output_bank=bank, synchronize=False))
+        if synchronize:
+            for res in results:
+                if res.event is not None and hasattr(res.event, "synchronize"):
+                    res.event.synchronize()
+        return results
+
+    def decode_layers_batch(
+        self,
+        plans: Sequence[PagedChunkPlan],
+        lengths_list: Sequence[tuple[int, ...]],
+        descriptors: Sequence[bytes],
+        *,
+        synchronize: bool = False,
+    ) -> list[Any]:
+        """Fused multi-chunk / K+V batch decode with single end-of-wave synchronization fence."""
+        if not (len(plans) == len(lengths_list) == len(descriptors)):
+            raise ValueError("plans, lengths_list, and descriptors must have identical length")
+        if not plans:
+            return []
+        if len({p.slot_id for p in plans}) != len(plans):
+            raise ValueError("Concurrent plans must use distinct slots")
+        events: list[Any] = []
+        for pl, lens, desc in zip(plans, lengths_list, descriptors, strict=True):
+            events.append(self.decompress(pl, lens, desc, synchronize=False))
+        if synchronize:
+            for ev in events:
+                if ev is not None and hasattr(ev, "synchronize"):
+                    ev.synchronize()
+        return events
+
+    def supports_codec_tag(self, tag: int) -> bool:
+        t = int(tag) & 0xFFFFFFFF
+        if self.runtime is not None:
+            return t == codec_tag(self.preset) or t == codec_tag("kvserve-gpu-3stage")
+        return t in (self._codec.tag, self._alt_passthrough.tag)
+
+    def _copy_span_to_host(self, addr: int, nbytes: int) -> bytes:
+        if nbytes <= 0 or addr == 0:
+            return b""
+        if self.runtime is None:
+            slot0 = self._portable_slots[0] if self._portable_slots else None
+            if slot0 is not None and not slot0.is_cuda:
+                return bytes(memoryview((ctypes.c_ubyte * nbytes).from_address(addr)).cast("B"))
+        pool = self.ensure_pinned_pool(max(4096, nbytes))
+        with pool.checkout(nbytes) as ring_slot:
+            cudart = ctypes.CDLL("libcudart.so")
+            rc = cudart.cudaMemcpy(
+                ctypes.c_void_p(ring_slot.addr),
+                ctypes.c_void_p(addr),
+                ctypes.c_size_t(nbytes),
+                ctypes.c_int(2),  # cudaMemcpyDeviceToHost
+            )
+            if rc != 0:
+                raise RuntimeError(f"cudaMemcpy DeviceToHost failed: {rc}")
+            return bytes(ring_slot.view(nbytes))
+
+    def _copy_host_to_span(self, data: bytes | memoryview, addr: int) -> None:
+        mv = data if isinstance(data, memoryview) else memoryview(data)
+        if mv.ndim != 1 or mv.format != "B":
+            mv = mv.cast("B")
+        if mv.nbytes == 0:
+            return
+        if self.runtime is None:
+            slot0 = self._portable_slots[0] if self._portable_slots else None
+            if slot0 is not None and not slot0.is_cuda:
+                memoryview((ctypes.c_ubyte * mv.nbytes).from_address(addr)).cast("B")[:] = mv
+                return
+        pool = self.ensure_pinned_pool(max(4096, mv.nbytes))
+        with pool.checkout(mv.nbytes) as ring_slot:
+            ring_slot.view(mv.nbytes)[:] = mv
+            cudart = ctypes.CDLL("libcudart.so")
+            rc = cudart.cudaMemcpy(
+                ctypes.c_void_p(addr),
+                ctypes.c_void_p(ring_slot.addr),
+                ctypes.c_size_t(mv.nbytes),
+                ctypes.c_int(1),  # cudaMemcpyHostToDevice
+            )
+            if rc != 0:
+                raise RuntimeError(f"cudaMemcpy HostToDevice failed: {rc}")
+
+    def export_tier_frame(self, plan: PagedChunkPlan, result: CompressedChunkResult) -> bytes:
+        """Export an already-compressed chunk as an `MCKVHDR1` frame (Compress-Once, Tier-Through)."""
+        if result.event is not None and hasattr(result.event, "synchronize"):
+            result.event.synchronize()
+        manifest = PagedStoreManifest.from_bytes(result.descriptor)
+        c_len, a_len, t_len = manifest.lengths
+        seg0 = self._copy_span_to_host(result.buffers[0][0], c_len)
+
+        # Portable slot with no aux/tail is already a self-contained MCKVHDR1 frame!
+        if self.runtime is None and a_len == 0 and t_len == 0 and len(seg0) >= FRAME_HEADER_BYTES and seg0[:8] == b"MCKVHDR1":
+            return seg0
+
+        seg1 = self._copy_span_to_host(result.buffers[1][0], a_len) if a_len > 0 else b""
+        seg2 = self._copy_span_to_host(result.buffers[2][0], t_len) if t_len > 0 else b""
+        envelope_payload = result.descriptor + seg0 + seg1 + seg2
+        comp_role = "k" if plan.component_id == 0 else ("v" if plan.component_id == 1 else "state")
+        elem_count = result.decoded_bytes // max(1, self._elem_bytes)
+        pcrc = fast_crc32(envelope_payload)
+        hdr = FrameHeader(
+            codec_id_tag=codec_tag(self.preset),
+            dtype=self._dtype,
+            flags=FLAG_HAS_RAW_TAIL | FLAG_CRC32_PRESENT,
+            element_count=elem_count,
+            payload_bytes=len(envelope_payload),
+            group_size=self.group_size,
+            state_kind="paged_kv",
+            component=comp_role,  # type: ignore[arg-type]
+            shape=(elem_count,),
+            payload_crc32=pcrc,
+        )
+        return hdr.to_bytes() + envelope_payload
+
+    def import_tier_frame(
+        self,
+        plan: PagedChunkPlan,
+        frame: bytes | bytearray | memoryview,
+        *,
+        synchronize: bool = False,
+    ) -> Any:
+        """Restore an `MCKVHDR1` tier-through frame directly on target device or via `alternatives`."""
+        mv = frame if isinstance(frame, memoryview) else memoryview(frame)
+        if mv.ndim != 1 or mv.format != "B":
+            mv = mv.cast("B")
+        hdr = FrameHeader.from_bytes(mv)
+        end = hdr.payload_offset + hdr.payload_bytes
+        if mv.nbytes != end:
+            raise FormatMismatchError(f"Tier frame size mismatch: {mv.nbytes} != {end}")
+        payload_mv = mv[hdr.payload_offset:end]
+        if (hdr.flags & FLAG_CRC32_PRESENT) and fast_crc32(payload_mv) != hdr.payload_crc32:
+            raise FormatMismatchError("Tier frame payload CRC32 corrupted")
+
+        if hdr.dtype != self._dtype or hdr.component != plan.component_label:
+            raise FormatMismatchError("Tier frame dtype or component does not match target")
+        # 1. Envelope frame carrying [64B MCSG descriptor || seg0 || seg1 || seg2]
+        if hdr.flags & FLAG_HAS_RAW_TAIL:
+            if payload_mv.nbytes < MANIFEST_HEADER_BYTES:
+                raise FormatMismatchError("Truncated MCSG envelope in tier frame")
+            desc = bytes(payload_mv[:MANIFEST_HEADER_BYTES])
+            manifest = PagedStoreManifest.from_bytes(desc)
+            if len(manifest.lengths) != 3 or manifest.component_id != plan.component_id:
+                raise FormatMismatchError("Invalid tier envelope segments or component")
+            if manifest.profile.hex() not in (self.wire_profile, *self.alternatives):
+                raise FormatMismatchError("Tier envelope wire profile mismatch")
+            c_len, a_len, t_len = manifest.lengths
+            if payload_mv.nbytes != MANIFEST_HEADER_BYTES + c_len + a_len + t_len:
+                raise FormatMismatchError("Tier envelope segment sizes mismatch")
+            if self.supports_codec_tag(hdr.codec_id_tag):
+                spans = self.slot_buffers(plan.slot_id)
+                for size, (addr, cap) in zip(manifest.lengths, spans, strict=True):
+                    if size > cap or (size and not addr):
+                        raise CapacityExceededError("Incoming tier segment exceeds slot capacity")
+                off = MANIFEST_HEADER_BYTES
+                if c_len > 0:
+                    self._copy_host_to_span(payload_mv[off : off + c_len], spans[0][0])
+                    off += c_len
+                if a_len > 0:
+                    self._copy_host_to_span(payload_mv[off : off + a_len], spans[1][0])
+                    off += a_len
+                if t_len > 0:
+                    self._copy_host_to_span(payload_mv[off : off + t_len], spans[2][0])
+                return self.decompress(plan, manifest.lengths, desc, synchronize=synchronize)
+            raise FormatMismatchError(
+                f"Target PagedKVCodecProvider ({self.preset!r}) cannot natively decode hardware envelope tag {hdr.codec_id_tag:#010x}"
+            )
+
+        # 2. Direct single-segment MCKVHDR1 frame: direct slot decode if natively supported
+        if self.runtime is None and self.supports_codec_tag(hdr.codec_id_tag):
+            slot = self._portable_slots[plan.slot_id]
+            if mv.nbytes > slot.codec_cap:
+                raise CapacityExceededError("Tier frame exceeds slot codec capacity")
+            slot.write_codec(mv)
+            is_raw = hdr.codec_id_tag == self._alt_passthrough.tag
+            decoded_bytes = hdr.element_count * element_nbytes(hdr.dtype)
+            manifest = PagedStoreManifest(
+                component_id=plan.component_id,
+                lengths=(mv.nbytes, 0, 0),
+                decoded_bytes=decoded_bytes,
+                profile=bytes.fromhex(self.wire_profile),
+                raw_passthrough=is_raw,
+            )
+            return self.decompress(
+                plan,
+                manifest.lengths,
+                manifest.to_bytes(checksum=True, mooncake_strict_flags=True),
+                synchronize=synchronize,
+            )
+
+        # 3. Cross-codec fallback via CodecZoo (`alternatives` route -> scatter into paged blocks)
+        import numpy as np
+
+        fmt = codec_id_for_tag(hdr.codec_id_tag)
+        if fmt is None:
+            raise FormatMismatchError(f"Unknown tier frame codec tag {hdr.codec_id_tag:#010x}")
+        fallback_dec = load_codec(fmt, threads=self._threads)
+        if len(plan.blocks) != 1 or not self._layer_names:
+            raise FormatMismatchError("Tier fallback requires one bound block group")
+        block_ids = plan.blocks[0]
+        total_valid = int(plan.valid_tokens.get(0, len(block_ids) * self._page_size))
+        if not 0 < total_valid <= len(block_ids) * self._page_size or any(
+            not 0 <= bid < self._num_blocks for bid in block_ids
+        ):
+            raise FormatMismatchError("Invalid tier fallback block geometry")
+        num_layers = len(self._layer_names)
+        restored = np.empty(
+            (total_valid, num_layers, self._num_heads, self._head_dim),
+            dtype=self._np_storage_dtype(),
+        )
+        if hdr.element_count != restored.size:
+            raise FormatMismatchError("Tier frame element count does not match target")
+        written = fallback_dec.decode_into(mv, memoryview(restored).cast("B"))
+        if written != restored.nbytes:
+            raise FormatMismatchError("Incomplete tier frame decode")
+        cursor = 0
+        for bid in block_ids:
+            take = min(self._page_size, total_valid - cursor)
+            if take <= 0:
+                break
+            for l_idx, lname in enumerate(self._layer_names):
+                part_pool = self._kv_caches[lname][plan.component_id]
+                self._scatter_page_slice(part_pool, bid, take, restored[cursor : cursor + take, l_idx])
+            cursor += take
+        ev = _CompletionEvent()
+        if synchronize:
+            ev.synchronize()
+        return ev
 
     def shutdown(self) -> None:
         if self.runtime is not None and hasattr(self.runtime, "shutdown"):

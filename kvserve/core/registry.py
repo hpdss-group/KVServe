@@ -80,9 +80,9 @@ class CodecZoo:
             for k in (key, *norm_aliases):
                 self._aliases[k] = key
 
-    def discover_plugins(self) -> None:
+    def discover_plugins(self, *, force: bool = False) -> None:
         with self._lock:
-            if self._ep_loaded:
+            if self._ep_loaded and not force:
                 return
             self._ep_loaded = True
         for ep in entry_points(group=CODEC_ENTRY_POINT_GROUP):
@@ -103,6 +103,20 @@ class CodecZoo:
             if category is None:
                 return dict(self._presets)
             return {k: v for k, v in self._presets.items() if v.category == category}
+
+    def codec_id_for_tag(self, tag: int) -> str | None:
+        from .header import codec_tag
+
+        self.discover_plugins()
+        target_tag = int(tag) & 0xFFFFFFFF
+        with self._lock:
+            for name, info in self._presets.items():
+                if codec_tag(name) == target_tag:
+                    return name
+                for al in info.aliases:
+                    if codec_tag(al) == target_tag:
+                        return name
+        return None
 
     def load_codec(self, name: str, **kwargs: Any) -> Any:
         self.discover_plugins()
@@ -309,6 +323,16 @@ _register_builtin_presets()
 def list_codecs(*, category: str | None = None) -> dict[str, CodecPresetInfo]:
     """Return all registered KVServe codec presets (built-in Zoo + entry-point plugins)."""
     return _ZOO.list_codecs(category=category)
+
+
+def codec_id_for_tag(tag: int) -> str | None:
+    """Resolve canonical registered `format_id` from a 32-bit `FrameHeader.codec_id_tag`."""
+    return _ZOO.codec_id_for_tag(tag)
+
+
+def discover_plugins(*, force: bool = False) -> None:
+    """Discover `kvserve.codecs` entry-point plugins (re-scanning if `force=True`)."""
+    _ZOO.discover_plugins(force=force)
 
 
 def load_codec(name: str, **kwargs: Any) -> Any:
