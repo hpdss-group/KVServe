@@ -51,7 +51,7 @@ select_gpu() {
   local busy
   busy=$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader)
   IDLE_GPU=$(nvidia-smi --query-gpu=uuid,memory.used,utilization.gpu --format=csv,noheader,nounits |
-    awk -F, -v wanted="__GPU_UUID__" -v busy="$busy" '(!wanted || $1 == wanted) && $2+0 < 64 && $3+0 == 0 && !index(busy,$1) {print $1; exit}')
+    awk -F, -v wanted="__GPU_UUID__" -v busy="$busy" '(!wanted || $1 == wanted) && $2+0 < 64 && $3+0 == 0 && !index(busy,$1) && !found {print $1; found=1}')
   [ -n "$IDLE_GPU" ] || { echo "No idle GPU" >&2; exit 1; }
   echo "CUDA_VISIBLE_DEVICES=$IDLE_GPU"
 }
@@ -523,7 +523,7 @@ trap cleanup EXIT
 echo "Run directory: $REMOTE_DIR"
 sed "s|lzd-docker|$CPU_CONTAINER|g; s|gyd_KV_6|$GPU_CONTAINER|g; s|__GPU_UUID__|$GPU_UUID|g; s|/tmp/kvserve_v03_|$REMOTE_DIR/|g; s|$REMOTE_DIR/root|$REMOTE_DIR|g" "$LOCAL_DIR/run.sh" > "$LOCAL_DIR/payload.sh"
 ssh "$VERIFY_HOST" "set -e; for c in $CPU_CONTAINER $GPU_CONTAINER; do docker exec \$c mkdir '$REMOTE_DIR'; done"
-git ls-files -z --cached --others --exclude-standard -- kvserve kvserve_v1 tests presets configs scripts examples assets docs benchmarks/artifacts/paper_repro README.md LICENSE MANIFEST.in pyproject.toml setup.py pytest.ini requirements.txt |
+git ls-files -z --cached --others --exclude-standard -- kvserve kvserve_v1 tests presets configs scripts examples assets docs benchmarks/artifacts/paper_repro README.md LICENSE NOTICE MANIFEST.in pyproject.toml setup.py pytest.ini requirements.txt |
   rsync -az --from0 --files-from=- ./ "$VERIFY_HOST:$REMOTE_DIR/remote_verify/"
 if [[ -n "${MOONCAKE_REPO:-}" ]]; then
   echo "Mooncake compatibility baseline: $(git -C "$MOONCAKE_REPO" rev-parse HEAD)"

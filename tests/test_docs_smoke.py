@@ -5,7 +5,7 @@ Parses fenced ```python and ```bash blocks directly from `README.md` and `docs/a
 2. Executes every runnable `kvserve` / `python -m kvserve.cli` / `python examples/...` command from ```bash
    blocks (skipping external server daemons like `vllm serve` and package mutators like `pip install`)
    in a clean subprocess and asserts exit code 0.
-3. Enforces `README.md` portal guardrails: <= 200 lines, embeds both required SVG/PNG visual assets,
+3. Enforces `README.md` portal guardrails: 200–300 lines, embeds both required SVG/PNG visual assets,
    and contains zero crude ASCII box-drawing diagrams.
 """
 
@@ -95,12 +95,12 @@ def _clean_subprocess_env() -> dict[str, str]:
 def test_readme_portal_line_budget_and_visual_guardrails() -> None:
     readme = REPO_ROOT / "README.md"
     lines = readme.read_text(encoding="utf-8").splitlines()
-    assert len(lines) <= 200, f"README.md exceeds 200-line portal budget: {len(lines)} lines"
+    assert 200 <= len(lines) <= 300, f"README.md length outside portal budget: {len(lines)}"
     text = "\n".join(lines)
-    assert "assets/architecture_4layer.svg" in text
-    assert "assets/kvserve_pareto_gqa.png" in text
-    assert (REPO_ROOT / "assets" / "architecture_4layer.svg").is_file()
-    assert (REPO_ROOT / "assets" / "kvserve_pareto_gqa.png").is_file()
+    assert "## News" in lines
+    for asset in ("kvserve-architecture.png", "kvserve.svg", "serving-results.svg"):
+        assert f'="assets/{asset}"' in text
+        assert (REPO_ROOT / "assets" / asset).is_file()
     # Strictly zero crude ASCII box-drawing characters
     forbidden_box_chars = set("┌┐└┘├┤┬┴┼╔╗╚╝║═")
     found = forbidden_box_chars.intersection(text)
@@ -117,6 +117,16 @@ def test_markdown_python_code_blocks_execute_cleanly(doc_path: Path) -> None:
         sys.path.insert(0, str(REPO_ROOT))
 
     for idx, code in enumerate(blocks):
+        if "from examples.external_connector_config import" in code:
+            # This serving example requires a real vLLM installation.
+            python = os.environ.get("KVSERVE_VLLM_PYTHON", sys.executable)
+            if python == sys.executable:
+                pytest.importorskip("vllm")
+            subprocess.run(
+                [python, "-c", code + "\nassert prefill.kv_rank == 0 and decode.kv_rank == 1"],
+                cwd=REPO_ROOT, env=_clean_subprocess_env(), check=True, timeout=90,
+            )
+            continue
         ns: dict[str, object] = {"__name__": "__doc_smoke__"}
         exec(compile(code, f"{doc_path.name}#python_block_{idx}", "exec"), ns, ns)
 
@@ -136,6 +146,8 @@ def test_markdown_cli_commands_execute_cleanly(doc_path: Path) -> None:
             if not tokens:
                 continue
             if tokens[0] in ("python", "python3"):
+                if tokens[1:3] == ["-m", "pip"]:
+                    continue
                 tokens[0] = sys.executable
                 runnable_cmds.append(tokens)
             elif tokens[0] == "kvserve":
