@@ -65,8 +65,7 @@ echo "================ 2. T1/T2 BEFORE vs AFTER BENCHMARK (lzd-docker, 8-Core AV
 mkdir -p /tmp/kvserve_v03_before_dir
 tar -xf before.tar -C /tmp/kvserve_v03_before_dir
 
-docker cp /tmp/kvserve_v03_before_dir lzd-docker:/tmp/kvserve_v03_before_dir
-docker cp /tmp/kvserve_v03_remote_verify lzd-docker:/tmp/kvserve_v03_remote_verify
+tar -cf - before_dir remote_verify | docker exec -i lzd-docker tar -xf - -C /tmp/kvserve_v03_root
 
 # Match inputs, API, affinity, CRC and output allocation, then reverse the order.
 for tree in before_dir remote_verify remote_verify before_dir; do
@@ -386,8 +385,7 @@ exit "$failed"
 
 echo "================ 5. CUDA GPU + REAL Qwen2.5-7B-Instruct E2E & TIER-THROUGH IN gyd_KV_6 ================"
 select_gpu
-docker cp /tmp/kvserve_v03_before_dir gyd_KV_6:/tmp/kvserve_v03_before_dir
-docker cp /tmp/kvserve_v03_remote_verify gyd_KV_6:/tmp/kvserve_v03_remote_verify
+tar -cf - before_dir remote_verify | docker exec -i gyd_KV_6 tar -xf - -C /tmp/kvserve_v03_root
 
 docker exec -e CUDA_VISIBLE_DEVICES="${IDLE_GPU}" -e OMP_NUM_THREADS=4 -e HF_HUB_OFFLINE=1 -e MAX_JOBS=4 -e KVSERVE_CPU_SIMD_CACHE_DIR=/tmp/kvserve_v03_cache \
   -e PYTHONPATH="/tmp/kvserve_v03_remote_verify:/data/mooncake-contract-stack-20261125/nvcomp6" \
