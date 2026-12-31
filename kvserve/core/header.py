@@ -28,6 +28,7 @@ MCSG_MAGIC = b"MCSG"
 FRAME_HEADER_BYTES = 64
 MANIFEST_HEADER_BYTES = 64
 FORMAT_VERSION = 1
+G64_EXTENDED_VERSION = 2
 
 # Header flags (uint8)
 FLAG_CRC32_PRESENT = 0x01
@@ -36,10 +37,12 @@ FLAG_HAS_RAW_TAIL = 0x04     # Terminal unaligned tokens stored lossless
 FLAG_ASYM_OUTLIER = 0x08     # G64-O1 asymmetric INT4 + 1 exact outlier
 FLAG_LOWRANK_FACTOR = 0x10   # Standalone SVD / low-rank U, V factor frame
 FLAG_AXIS_TRANSPOSED = 0x20  # K channel-axis transposed before group quantization
+# Bits 6:7 hold token_axis + 1 for strided K. For flat v2 K, bit 6 marks a residual plane.
+FLAG_K_RESIDUAL = 0x40
 
 # 64-byte little-endian MCKVHDR1 layout:
 #   0..8   : magic (8s = b"MCKVHDR1")
-#   8..10  : version (H = 1)
+#   8..10  : version (H = 1 or 2)
 #   10     : dtype_code (B)
 #   11     : flags (B)
 #   12..16 : codec_tag_crc (I) - crc32 of codec_id string
@@ -208,7 +211,7 @@ class FrameHeader:
         ) = _MCKVHDR1_STRUCT.unpack(raw)
         if magic != MCKVHDR1_MAGIC:
             raise FormatMismatchError(f"Invalid frame magic: {magic!r}")
-        if version != FORMAT_VERSION:
+        if version not in (FORMAT_VERSION, G64_EXTENDED_VERSION):
             raise FormatMismatchError(f"Unsupported frame version: {version}")
         calc_hdr_crc = crc32(raw[:60]) & 0xFFFFFFFF
         if hdr_crc != calc_hdr_crc:
@@ -232,6 +235,19 @@ class FrameHeader:
                 raise FormatMismatchError(
                     f"Header shape {dims} product {prod(dims)} != element_count {elem_count}"
                 )
+        axis = flags >> 6
+        if version == G64_EXTENDED_VERSION:
+            base = flags & ~(FLAG_CRC32_PRESENT | 0xC0)
+            if group_size != 64 or comp != "k" or dtype_code not in (1, 2, 3):
+                raise FormatMismatchError("Invalid extended G64 K header")
+            if base == (FLAG_ASYM_OUTLIER | FLAG_AXIS_TRANSPOSED):
+                if not 1 <= axis < len(dims):
+                    raise FormatMismatchError("Invalid strided token axis")
+            elif not ((flags & ~FLAG_CRC32_PRESENT) == (FLAG_ASYM_OUTLIER | FLAG_K_RESIDUAL)
+                      and sk == "paged_kv" and dtype == "bf16"):
+                raise FormatMismatchError("Invalid paged K residual header")
+        elif axis and not (flags & FLAG_AXIS_TRANSPOSED):
+            raise FormatMismatchError("Unexpected extension on a flat v1 frame")
         return cls(
             codec_id_tag=c_tag,
             dtype=dtype,

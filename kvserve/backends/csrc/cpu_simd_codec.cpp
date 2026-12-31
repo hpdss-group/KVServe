@@ -37,6 +37,14 @@ namespace {
 constexpr uint32_t kGroupSize = 64;
 constexpr uint64_t kMetaBytes = 13;  // scale(fp32), q_min(fp32), outlier(fp32), idx(u8)
 constexpr uint64_t kMinParallelGroups = 128;
+constexpr uint32_t kFrameHeaderBytes = 64;
+
+constexpr uint8_t kFlagCrc32Present = 0x01;
+constexpr uint8_t kFlagRawPassthrough = 0x02;
+constexpr uint8_t kFlagAsymOutlier = 0x08;
+constexpr uint8_t kFlagAxisTransposed = 0x20;
+constexpr uint8_t kFlagKResidual = 0x40;  // Only when not transposed.
+constexpr uint16_t kExtendedVersion = 2;
 
 enum IsaCode : int {
     kIsaScalar = 0,
@@ -57,8 +65,44 @@ inline uint64_t PayloadBytes(uint64_t n) {
     return PackedBytes(n) + GroupCount(n) * kMetaBytes;
 }
 
+inline uint64_t StridedPayloadBytes(uint64_t total_channels, uint64_t seq_len) {
+    return (total_channels == 0 || seq_len == 0) ? 0 : total_channels * PayloadBytes(seq_len);
+}
+
 inline size_t ElemBytes(int dtype_code) {
     return dtype_code == 2 ? 4 : 2;
+}
+
+inline void StoreLe16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+}
+
+inline void StoreLe32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+}
+
+inline void StoreLe64(uint8_t* p, uint64_t v) {
+    StoreLe32(p, static_cast<uint32_t>(v & 0xffffffffull));
+    StoreLe32(p + 4, static_cast<uint32_t>(v >> 32));
+}
+
+inline uint16_t LoadLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t LoadLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline uint64_t LoadLe64(const uint8_t* p) {
+    return static_cast<uint64_t>(LoadLe32(p)) | (static_cast<uint64_t>(LoadLe32(p + 4)) << 32);
 }
 
 inline float Fp16ToFp32(uint16_t h) {
@@ -163,15 +207,10 @@ inline int ClampUInt4(float x, float q_min, float inv_scale, bool use_double, do
     return static_cast<int>(std::nearbyint(s));
 }
 
-void EncodeGroupScalar(const uint8_t* src, uint8_t* packed, uint64_t elem_count, int dtype, uint64_t g) {
-    const uint64_t base = g * kGroupSize;
-    const int n = static_cast<int>(std::min<uint64_t>(kGroupSize, elem_count - base));
-    uint8_t* out = packed + base / 2;
-    uint8_t* meta = packed + PackedBytes(elem_count) + g * kMetaBytes;
-
+void EncodeSingleGroupScalar(const uint8_t* group_src, uint8_t* out, uint8_t* meta, int n, int dtype) {
     float vals[kGroupSize]{};
     for (int i = 0; i < n; ++i) {
-        vals[i] = ReadElem(src, base + i, dtype);
+        vals[i] = ReadElem(group_src, static_cast<uint64_t>(i), dtype);
         if (!std::isfinite(vals[i])) {
             std::memset(meta, 0, kMetaBytes);
             std::memset(out, 0, static_cast<size_t>((n + 1) / 2));
@@ -242,11 +281,7 @@ void EncodeGroupScalar(const uint8_t* src, uint8_t* packed, uint64_t elem_count,
     }
 }
 
-bool DecodeGroupScalar(const uint8_t* packed, uint8_t* dst, uint64_t elem_count, int dtype, uint64_t g) {
-    const uint64_t base = g * kGroupSize;
-    const int n = static_cast<int>(std::min<uint64_t>(kGroupSize, elem_count - base));
-    const uint8_t* in = packed + base / 2;
-    const uint8_t* meta = packed + PackedBytes(elem_count) + g * kMetaBytes;
+bool DecodeSingleGroupScalar(const uint8_t* in, const uint8_t* meta, uint8_t* group_dst, int n, int dtype) {
     float scale = 0.0f, q_min = 0.0f, out_val = 0.0f;
     std::memcpy(&scale, meta, 4);
     std::memcpy(&q_min, meta + 4, 4);
@@ -258,24 +293,24 @@ bool DecodeGroupScalar(const uint8_t* packed, uint8_t* dst, uint64_t elem_count,
     const int pairs = n / 2;
     for (int k = 0; k < pairs; ++k) {
         const uint8_t bv = in[k];
-        WriteElem(dst, base + 2 * k, dtype, static_cast<float>(bv & 15) * scale + q_min);
-        WriteElem(dst, base + 2 * k + 1, dtype, static_cast<float>(bv >> 4) * scale + q_min);
+        WriteElem(group_dst, static_cast<uint64_t>(2 * k), dtype, static_cast<float>(bv & 15) * scale + q_min);
+        WriteElem(group_dst, static_cast<uint64_t>(2 * k + 1), dtype, static_cast<float>(bv >> 4) * scale + q_min);
     }
     if (n & 1) {
-        WriteElem(dst, base + n - 1, dtype, static_cast<float>(in[pairs] & 15) * scale + q_min);
+        WriteElem(group_dst, static_cast<uint64_t>(n - 1), dtype, static_cast<float>(in[pairs] & 15) * scale + q_min);
     }
-    WriteElem(dst, base + out_idx, dtype, out_val);
+    WriteElem(group_dst, static_cast<uint64_t>(out_idx), dtype, out_val);
     return true;
 }
 
 #if KVS_ARM_NEON
 inline float32x4_t Load4Neon(const uint8_t* p, uint64_t idx, int dtype) {
-    if (dtype == 1) {  // bf16 -> fp32 via u16 shift left 16
+    if (dtype == 1) {
         uint16x4_t h = vld1_u16(reinterpret_cast<const uint16_t*>(p + 2 * idx));
         uint32x4_t u = vshll_n_u16(h, 16);
         return vreinterpretq_f32_u32(u);
     }
-    if (dtype == 3) {  // fp16 -> fp32 hardware vcvt_f32_f16
+    if (dtype == 3) {
         float16x4_t h = vld1_f16(reinterpret_cast<const __fp16*>(p + 2 * idx));
         return vcvt_f32_f16(h);
     }
@@ -292,7 +327,6 @@ inline void Store4Neon(uint8_t* p, uint64_t idx, int dtype, float32x4_t v) {
         vst1_f16(reinterpret_cast<__fp16*>(p + 2 * idx), h);
         return;
     }
-    // bf16 round-to-nearest-even matching Scalar/AVX2/AVX-512 bit-for-bit
     uint32x4_t b = vreinterpretq_u32_f32(v);
     uint32x4_t exp_mask = vdupq_n_u32(0x7f800000u);
     uint32x4_t is_spec = vceqq_u32(vandq_u32(b, exp_mask), exp_mask);
@@ -303,16 +337,12 @@ inline void Store4Neon(uint8_t* p, uint64_t idx, int dtype, float32x4_t v) {
     vst1_u16(reinterpret_cast<uint16_t*>(p + 2 * idx), out);
 }
 
-bool EncodeGroupNeon(const uint8_t* src, uint8_t* packed, uint64_t elem_count, int dtype, uint64_t g) {
-    const uint64_t base = g * kGroupSize;
-    uint8_t* out = packed + base / 2;
-    uint8_t* meta = packed + PackedBytes(elem_count) + g * kMetaBytes;
-
+bool EncodeSingleGroupNeon(const uint8_t* group_src, uint8_t* out, uint8_t* meta, int dtype) {
     float32x4_t x[16];
     uint32x4_t abs_mask = vdupq_n_u32(0x7fffffffu);
     uint32x4_t abs_max = vdupq_n_u32(0);
     for (int i = 0; i < 16; ++i) {
-        x[i] = Load4Neon(src, base + 4 * i, dtype);
+        x[i] = Load4Neon(group_src, static_cast<uint64_t>(4 * i), dtype);
         abs_max = vmaxq_u32(abs_max, vandq_u32(vreinterpretq_u32_f32(x[i]), abs_mask));
     }
     if (vmaxvq_u32(abs_max) >= 0x7f800000u) {
@@ -395,10 +425,7 @@ bool EncodeGroupNeon(const uint8_t* src, uint8_t* packed, uint64_t elem_count, i
     return true;
 }
 
-bool DecodeGroupNeon(const uint8_t* packed, uint8_t* dst, uint64_t elem_count, int dtype, uint64_t g) {
-    const uint64_t base = g * kGroupSize;
-    const uint8_t* in = packed + base / 2;
-    const uint8_t* meta = packed + PackedBytes(elem_count) + g * kMetaBytes;
+bool DecodeSingleGroupNeon(const uint8_t* in, const uint8_t* meta, uint8_t* group_dst, int dtype) {
     float scale = 0.0f, q_min = 0.0f, out_val = 0.0f;
     std::memcpy(&scale, meta, 4);
     std::memcpy(&q_min, meta + 4, 4);
@@ -415,7 +442,7 @@ bool DecodeGroupNeon(const uint8_t* packed, uint8_t* dst, uint64_t elem_count, i
         uint8x16_t raw = vld1q_u8(in + half * 16);
         uint8x16_t lo = vandq_u8(raw, mask);
         uint8x16_t hi = vshrq_n_u8(raw, 4);
-        uint8x16x2_t zipped = vzipq_u8(lo, hi);  // 32 unpacked nibbles in order
+        uint8x16x2_t zipped = vzipq_u8(lo, hi);
         for (int part = 0; part < 2; ++part) {
             uint8x16_t vec16 = zipped.val[part];
             uint16x8_t u16_lo = vmovl_u8(vget_low_u8(vec16));
@@ -424,14 +451,14 @@ bool DecodeGroupNeon(const uint8_t* packed, uint8_t* dst, uint64_t elem_count, i
             float32x4_t f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_lo)));
             float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_hi)));
             float32x4_t f3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16_hi)));
-            uint64_t off = base + half * 32 + part * 16;
-            Store4Neon(dst, off + 0, dtype, vaddq_f32(vmulq_f32(f0, vscale), vmin));
-            Store4Neon(dst, off + 4, dtype, vaddq_f32(vmulq_f32(f1, vscale), vmin));
-            Store4Neon(dst, off + 8, dtype, vaddq_f32(vmulq_f32(f2, vscale), vmin));
-            Store4Neon(dst, off + 12, dtype, vaddq_f32(vmulq_f32(f3, vscale), vmin));
+            uint64_t off = static_cast<uint64_t>(half * 32 + part * 16);
+            Store4Neon(group_dst, off + 0, dtype, vaddq_f32(vmulq_f32(f0, vscale), vmin));
+            Store4Neon(group_dst, off + 4, dtype, vaddq_f32(vmulq_f32(f1, vscale), vmin));
+            Store4Neon(group_dst, off + 8, dtype, vaddq_f32(vmulq_f32(f2, vscale), vmin));
+            Store4Neon(group_dst, off + 12, dtype, vaddq_f32(vmulq_f32(f3, vscale), vmin));
         }
     }
-    WriteElem(dst, base + out_idx, dtype, out_val);
+    WriteElem(group_dst, static_cast<uint64_t>(out_idx), dtype, out_val);
     return true;
 }
 #endif  // KVS_ARM_NEON
@@ -469,19 +496,14 @@ KVS_TARGET_AVX2 inline void Store8Avx2(uint8_t* p, uint64_t idx, int dtype, __m2
                      _mm_packus_epi32(_mm256_castsi256_si128(r), _mm256_extracti128_si256(r, 1)));
 }
 
-KVS_TARGET_AVX2 bool EncodeGroupAvx2(const uint8_t* src, uint8_t* packed, uint64_t elem_count, int dtype, uint64_t g) {
-    const uint64_t base = g * kGroupSize;
-    uint8_t* out = packed + base / 2;
-    uint8_t* meta = packed + PackedBytes(elem_count) + g * kMetaBytes;
-
+KVS_TARGET_AVX2 bool EncodeSingleGroupAvx2(const uint8_t* group_src, uint8_t* out, uint8_t* meta, int dtype) {
     __m256 x[8];
     const __m256i abs_mask = _mm256_set1_epi32(0x7fffffff);
     const __m256i inf_bits = _mm256_set1_epi32(0x7f800000);
     __m256i non_finite = _mm256_setzero_si256();
     for (int i = 0; i < 8; ++i) {
-        x[i] = Load8Avx2(src, base + 8 * i, dtype);
+        x[i] = Load8Avx2(group_src, static_cast<uint64_t>(8 * i), dtype);
         __m256i ab = _mm256_and_si256(_mm256_castps_si256(x[i]), abs_mask);
-        // ab >= 0x7f800000 <=> ab > 0x7f7fffff
         non_finite = _mm256_or_si256(non_finite, _mm256_cmpgt_epi32(ab, _mm256_sub_epi32(inf_bits, _mm256_set1_epi32(1))));
     }
     if (!_mm256_testz_si256(non_finite, non_finite)) {
@@ -566,24 +588,20 @@ KVS_TARGET_AVX2 bool EncodeGroupAvx2(const uint8_t* src, uint8_t* packed, uint64
     return true;
 }
 
-KVS_TARGET_AVX512 bool EncodeGroupAvx512(const uint8_t* src, uint8_t* packed, uint64_t elem_count, int dtype, uint64_t g) {
-    const uint64_t base = g * kGroupSize;
-    uint8_t* out = packed + base / 2;
-    uint8_t* meta = packed + PackedBytes(elem_count) + g * kMetaBytes;
-
+KVS_TARGET_AVX512 bool EncodeSingleGroupAvx512(const uint8_t* group_src, uint8_t* out, uint8_t* meta, int dtype) {
     __m512 x[4];
     const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
     const __m512i max_fin = _mm512_set1_epi32(0x7f7fffff);
     __mmask16 bad_mask = 0;
     for (int i = 0; i < 4; ++i) {
         if (dtype == 1) {
-            __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 2 * (base + 16 * i)));
+            __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(group_src + 2 * (16 * i)));
             x[i] = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(h), 16));
         } else if (dtype == 3) {
-            __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 2 * (base + 16 * i)));
+            __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(group_src + 2 * (16 * i)));
             x[i] = _mm512_cvtph_ps(h);
         } else {
-            x[i] = _mm512_loadu_ps(reinterpret_cast<const float*>(src + 4 * (base + 16 * i)));
+            x[i] = _mm512_loadu_ps(reinterpret_cast<const float*>(group_src + 4 * (16 * i)));
         }
         __m512i ab = _mm512_and_si512(_mm512_castps_si512(x[i]), abs_mask);
         bad_mask |= _mm512_cmpgt_epi32_mask(ab, max_fin);
@@ -665,10 +683,7 @@ KVS_TARGET_AVX512 bool EncodeGroupAvx512(const uint8_t* src, uint8_t* packed, ui
     return true;
 }
 
-KVS_TARGET_AVX2 bool DecodeGroupAvx2(const uint8_t* packed, uint8_t* dst, uint64_t elem_count, int dtype, uint64_t g) {
-    const uint64_t base = g * kGroupSize;
-    const uint8_t* in = packed + base / 2;
-    const uint8_t* meta = packed + PackedBytes(elem_count) + g * kMetaBytes;
+KVS_TARGET_AVX2 bool DecodeSingleGroupAvx2(const uint8_t* in, const uint8_t* meta, uint8_t* group_dst, int dtype) {
     float scale = 0.0f, q_min = 0.0f, out_val = 0.0f;
     std::memcpy(&scale, meta, 4);
     std::memcpy(&q_min, meta + 4, 4);
@@ -685,19 +700,16 @@ KVS_TARGET_AVX2 bool DecodeGroupAvx2(const uint8_t* packed, uint8_t* dst, uint64
                             _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(b, 4), mask), 8));
         const __m128i l = _mm256_castsi256_si128(b);
         const __m128i h = _mm256_extracti128_si256(b, 1);
-        Store8Avx2(dst, base + k, dtype, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(l)), vscale), vmin));
-        Store8Avx2(dst, base + k + 8, dtype, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(l, 8))), vscale), vmin));
-        Store8Avx2(dst, base + k + 16, dtype, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(h)), vscale), vmin));
-        Store8Avx2(dst, base + k + 24, dtype, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(h, 8))), vscale), vmin));
+        Store8Avx2(group_dst, static_cast<uint64_t>(k), dtype, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(l)), vscale), vmin));
+        Store8Avx2(group_dst, static_cast<uint64_t>(k + 8), dtype, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(l, 8))), vscale), vmin));
+        Store8Avx2(group_dst, static_cast<uint64_t>(k + 16), dtype, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(h)), vscale), vmin));
+        Store8Avx2(group_dst, static_cast<uint64_t>(k + 24), dtype, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(h, 8))), vscale), vmin));
     }
-    WriteElem(dst, base + out_idx, dtype, out_val);
+    WriteElem(group_dst, static_cast<uint64_t>(out_idx), dtype, out_val);
     return true;
 }
 
-KVS_TARGET_AVX512 bool DecodeGroupAvx512(const uint8_t* packed, uint8_t* dst, uint64_t elem_count, int dtype, uint64_t g) {
-    const uint64_t base = g * kGroupSize;
-    const uint8_t* in = packed + base / 2;
-    const uint8_t* meta = packed + PackedBytes(elem_count) + g * kMetaBytes;
+KVS_TARGET_AVX512 bool DecodeSingleGroupAvx512(const uint8_t* in, const uint8_t* meta, uint8_t* group_dst, int dtype) {
     float scale = 0.0f, q_min = 0.0f, out_val = 0.0f;
     std::memcpy(&scale, meta, 4);
     std::memcpy(&q_min, meta + 4, 4);
@@ -717,12 +729,12 @@ KVS_TARGET_AVX512 bool DecodeGroupAvx512(const uint8_t* packed, uint8_t* dst, ui
         const __m512 out0 = _mm512_add_ps(_mm512_mul_ps(a, vscale), vmin);
         const __m512 out1 = _mm512_add_ps(_mm512_mul_ps(c, vscale), vmin);
         if (dtype == 2) {
-            _mm512_storeu_ps(dst + 4 * (base + k), out0);
-            _mm512_storeu_ps(dst + 4 * (base + k + 16), out1);
+            _mm512_storeu_ps(group_dst + 4 * k, out0);
+            _mm512_storeu_ps(group_dst + 4 * (k + 16), out1);
         } else if (dtype == 3) {
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 2 * (base + k)),
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(group_dst + 2 * k),
                                 _mm512_cvtps_ph(out0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 2 * (base + k + 16)),
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(group_dst + 2 * (k + 16)),
                                 _mm512_cvtps_ph(out1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
         } else {
             for (int sub = 0; sub < 2; ++sub) {
@@ -734,51 +746,360 @@ KVS_TARGET_AVX512 bool DecodeGroupAvx512(const uint8_t* packed, uint8_t* dst, ui
                     bi, _mm512_add_epi32(_mm512_set1_epi32(0x7fff),
                                          _mm512_and_si512(_mm512_srli_epi32(bi, 16), _mm512_set1_epi32(1))));
                 r = _mm512_mask_mov_epi32(r, spec, bi);
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 2 * (base + k + 16 * sub)),
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(group_dst + 2 * (k + 16 * sub)),
                                     _mm512_cvtepi32_epi16(_mm512_srli_epi32(r, 16)));
             }
         }
     }
-    WriteElem(dst, base + out_idx, dtype, out_val);
+    WriteElem(group_dst, static_cast<uint64_t>(out_idx), dtype, out_val);
     return true;
 }
 #endif  // KVS_X86_SIMD
 
-inline void EncodeGroupDispatch(const uint8_t* src, uint8_t* packed, uint64_t elem_count, int dtype, uint64_t g, int isa) {
-    const uint64_t rem = std::min<uint64_t>(kGroupSize, elem_count - g * kGroupSize);
-    if (rem == kGroupSize) {
+inline void EncodeSingleGroupDispatch(
+    const uint8_t* group_src,
+    uint8_t* out,
+    uint8_t* meta,
+    int n,
+    int dtype,
+    int isa) {
+    if (n == static_cast<int>(kGroupSize)) {
 #if KVS_ARM_NEON
-        if (isa == kIsaNeon && EncodeGroupNeon(src, packed, elem_count, dtype, g)) return;
+        if (isa == kIsaNeon && EncodeSingleGroupNeon(group_src, out, meta, dtype)) return;
 #endif
 #if KVS_X86_SIMD
-        if (isa == kIsaAvx512 && EncodeGroupAvx512(src, packed, elem_count, dtype, g)) return;
-        if (isa == kIsaAvx2 && EncodeGroupAvx2(src, packed, elem_count, dtype, g)) return;
+        if (isa == kIsaAvx512 && EncodeSingleGroupAvx512(group_src, out, meta, dtype)) return;
+        if (isa == kIsaAvx2 && EncodeSingleGroupAvx2(group_src, out, meta, dtype)) return;
 #endif
     }
-    EncodeGroupScalar(src, packed, elem_count, dtype, g);
+    EncodeSingleGroupScalar(group_src, out, meta, n, dtype);
 }
 
-inline bool DecodeGroupDispatch(const uint8_t* packed, uint8_t* dst, uint64_t elem_count, int dtype, uint64_t g, int isa) {
-    const uint64_t rem = std::min<uint64_t>(kGroupSize, elem_count - g * kGroupSize);
-    if (rem == kGroupSize) {
+inline bool DecodeSingleGroupDispatch(
+    const uint8_t* in,
+    const uint8_t* meta,
+    uint8_t* group_dst,
+    int n,
+    int dtype,
+    int isa) {
+    if (n == static_cast<int>(kGroupSize)) {
 #if KVS_ARM_NEON
-        if (isa == kIsaNeon) {
-            return DecodeGroupNeon(packed, dst, elem_count, dtype, g);
-        }
+        if (isa == kIsaNeon) return DecodeSingleGroupNeon(in, meta, group_dst, dtype);
 #endif
 #if KVS_X86_SIMD
-        if (isa == kIsaAvx512) {
-            return DecodeGroupAvx512(packed, dst, elem_count, dtype, g);
-        }
-        if (isa == kIsaAvx2) {
-            return DecodeGroupAvx2(packed, dst, elem_count, dtype, g);
-        }
+        if (isa == kIsaAvx512) return DecodeSingleGroupAvx512(in, meta, group_dst, dtype);
+        if (isa == kIsaAvx2) return DecodeSingleGroupAvx2(in, meta, group_dst, dtype);
 #endif
     }
-    return DecodeGroupScalar(packed, dst, elem_count, dtype, g);
+    return DecodeSingleGroupScalar(in, meta, group_dst, n, dtype);
 }
 
-// Reusable std::thread pool with ZERO libgomp spin-wait storms (condition_variable parked workers, PID fork-safe)
+inline void EncodeFlatGroup(const uint8_t* src, uint8_t* packed, uint64_t elem_count, int dtype, uint64_t g, int isa) {
+    const uint64_t base = g * kGroupSize;
+    const int n = static_cast<int>(std::min<uint64_t>(kGroupSize, elem_count - base));
+    const size_t eb = ElemBytes(dtype);
+    EncodeSingleGroupDispatch(
+        src + base * eb,
+        packed + base / 2,
+        packed + PackedBytes(elem_count) + g * kMetaBytes,
+        n,
+        dtype,
+        isa);
+}
+
+inline bool DecodeFlatGroup(const uint8_t* packed, uint8_t* dst, uint64_t elem_count, int dtype, uint64_t g, int isa) {
+    const uint64_t base = g * kGroupSize;
+    const int n = static_cast<int>(std::min<uint64_t>(kGroupSize, elem_count - base));
+    const size_t eb = ElemBytes(dtype);
+    return DecodeSingleGroupDispatch(
+        packed + base / 2,
+        packed + PackedBytes(elem_count) + g * kMetaBytes,
+        dst + base * eb,
+        n,
+        dtype,
+        isa);
+}
+
+// Native L1 cache-set-conflict-free 16-channel strip encoder over (outer_count, seq_len, inner_stride)
+void EncodeStridedStrip(
+    const uint8_t* src,
+    uint8_t* dst_payload,
+    uint64_t outer_count,
+    uint64_t seq_len,
+    uint64_t inner_stride,
+    int dtype,
+    int isa,
+    uint64_t o,
+    uint64_t ic0,
+    int bc) {
+    (void)outer_count;
+    const uint64_t total_channels = outer_count * inner_stride;
+    const uint64_t per_ch_packed = PackedBytes(seq_len);
+    const uint64_t per_ch_groups = GroupCount(seq_len);
+    const uint64_t total_packed = total_channels * per_ch_packed;
+    const uint64_t full_groups = seq_len / kGroupSize;
+    const int rem = static_cast<int>(seq_len % kGroupSize);
+    const size_t eb = ElemBytes(dtype);
+
+    if (inner_stride == 1) {
+        const uint64_t ch = o;
+        const uint8_t* ch_src = src + ch * seq_len * eb;
+        uint8_t* ch_out = dst_payload + ch * per_ch_packed;
+        uint8_t* ch_meta = dst_payload + total_packed + (ch * per_ch_groups) * kMetaBytes;
+        for (uint64_t g = 0; g < full_groups; ++g) {
+            EncodeSingleGroupDispatch(
+                ch_src + g * kGroupSize * eb,
+                ch_out + g * 32,
+                ch_meta + g * kMetaBytes,
+                64,
+                dtype,
+                isa);
+        }
+        if (rem > 0) {
+            EncodeSingleGroupScalar(
+                ch_src + full_groups * kGroupSize * eb,
+                ch_out + full_groups * 32,
+                ch_meta + full_groups * kMetaBytes,
+                rem,
+                dtype);
+        }
+        return;
+    }
+
+    if (eb == 2) {
+        // 96 * 2 = 192 B (3 cache lines, 64B aligned & coprime to 64 L1d sets -> 0 set conflicts)
+        alignas(64) uint16_t tile16[16][96];
+        const auto* src16 = reinterpret_cast<const uint16_t*>(src);
+        for (uint64_t g = 0; g < full_groups; ++g) {
+            const uint64_t t0 = g * kGroupSize;
+            const uint16_t* row_base = src16 + (o * seq_len + t0) * inner_stride + ic0;
+            for (int dt = 0; dt < 64; ++dt) {
+                const uint16_t* row = row_base + static_cast<uint64_t>(dt) * inner_stride;
+                for (int dc = 0; dc < bc; ++dc) {
+                    tile16[dc][dt] = row[dc];
+                }
+            }
+            for (int dc = 0; dc < bc; ++dc) {
+                const uint64_t ch = o * inner_stride + ic0 + static_cast<uint64_t>(dc);
+                EncodeSingleGroupDispatch(
+                    reinterpret_cast<const uint8_t*>(tile16[dc]),
+                    dst_payload + ch * per_ch_packed + g * 32,
+                    dst_payload + total_packed + (ch * per_ch_groups + g) * kMetaBytes,
+                    64,
+                    dtype,
+                    isa);
+            }
+        }
+        if (rem > 0) {
+            const uint64_t t0 = full_groups * kGroupSize;
+            const uint16_t* row_base = src16 + (o * seq_len + t0) * inner_stride + ic0;
+            for (int dt = 0; dt < rem; ++dt) {
+                const uint16_t* row = row_base + static_cast<uint64_t>(dt) * inner_stride;
+                for (int dc = 0; dc < bc; ++dc) {
+                    tile16[dc][dt] = row[dc];
+                }
+            }
+            for (int dc = 0; dc < bc; ++dc) {
+                const uint64_t ch = o * inner_stride + ic0 + static_cast<uint64_t>(dc);
+                EncodeSingleGroupScalar(
+                    reinterpret_cast<const uint8_t*>(tile16[dc]),
+                    dst_payload + ch * per_ch_packed + full_groups * 32,
+                    dst_payload + total_packed + (ch * per_ch_groups + full_groups) * kMetaBytes,
+                    rem,
+                    dtype);
+            }
+        }
+    } else {
+        // 80 * 4 = 320 B (5 cache lines, 64B aligned & coprime to 64 L1d sets)
+        alignas(64) uint32_t tile32[16][80];
+        const auto* src32 = reinterpret_cast<const uint32_t*>(src);
+        for (uint64_t g = 0; g < full_groups; ++g) {
+            const uint64_t t0 = g * kGroupSize;
+            const uint32_t* row_base = src32 + (o * seq_len + t0) * inner_stride + ic0;
+            for (int dt = 0; dt < 64; ++dt) {
+                const uint32_t* row = row_base + static_cast<uint64_t>(dt) * inner_stride;
+                for (int dc = 0; dc < bc; ++dc) {
+                    tile32[dc][dt] = row[dc];
+                }
+            }
+            for (int dc = 0; dc < bc; ++dc) {
+                const uint64_t ch = o * inner_stride + ic0 + static_cast<uint64_t>(dc);
+                EncodeSingleGroupDispatch(
+                    reinterpret_cast<const uint8_t*>(tile32[dc]),
+                    dst_payload + ch * per_ch_packed + g * 32,
+                    dst_payload + total_packed + (ch * per_ch_groups + g) * kMetaBytes,
+                    64,
+                    dtype,
+                    isa);
+            }
+        }
+        if (rem > 0) {
+            const uint64_t t0 = full_groups * kGroupSize;
+            const uint32_t* row_base = src32 + (o * seq_len + t0) * inner_stride + ic0;
+            for (int dt = 0; dt < rem; ++dt) {
+                const uint32_t* row = row_base + static_cast<uint64_t>(dt) * inner_stride;
+                for (int dc = 0; dc < bc; ++dc) {
+                    tile32[dc][dt] = row[dc];
+                }
+            }
+            for (int dc = 0; dc < bc; ++dc) {
+                const uint64_t ch = o * inner_stride + ic0 + static_cast<uint64_t>(dc);
+                EncodeSingleGroupScalar(
+                    reinterpret_cast<const uint8_t*>(tile32[dc]),
+                    dst_payload + ch * per_ch_packed + full_groups * 32,
+                    dst_payload + total_packed + (ch * per_ch_groups + full_groups) * kMetaBytes,
+                    rem,
+                    dtype);
+            }
+        }
+    }
+}
+
+bool DecodeStridedStrip(
+    const uint8_t* src_payload,
+    uint8_t* dst,
+    uint64_t outer_count,
+    uint64_t seq_len,
+    uint64_t inner_stride,
+    int dtype,
+    int isa,
+    uint64_t o,
+    uint64_t ic0,
+    int bc) {
+    const uint64_t total_channels = outer_count * inner_stride;
+    const uint64_t per_ch_packed = PackedBytes(seq_len);
+    const uint64_t per_ch_groups = GroupCount(seq_len);
+    const uint64_t total_packed = total_channels * per_ch_packed;
+    const uint64_t full_groups = seq_len / kGroupSize;
+    const int rem = static_cast<int>(seq_len % kGroupSize);
+    const size_t eb = ElemBytes(dtype);
+
+    if (inner_stride == 1) {
+        const uint64_t ch = o;
+        uint8_t* ch_dst = dst + ch * seq_len * eb;
+        const uint8_t* ch_in = src_payload + ch * per_ch_packed;
+        const uint8_t* ch_meta = src_payload + total_packed + (ch * per_ch_groups) * kMetaBytes;
+        for (uint64_t g = 0; g < full_groups; ++g) {
+            if (!DecodeSingleGroupDispatch(
+                    ch_in + g * 32,
+                    ch_meta + g * kMetaBytes,
+                    ch_dst + g * kGroupSize * eb,
+                    64,
+                    dtype,
+                    isa)) {
+                return false;
+            }
+        }
+        if (rem > 0) {
+            if (!DecodeSingleGroupScalar(
+                    ch_in + full_groups * 32,
+                    ch_meta + full_groups * kMetaBytes,
+                    ch_dst + full_groups * kGroupSize * eb,
+                    rem,
+                    dtype)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (eb == 2) {
+        alignas(64) uint16_t tile16[16][96];
+        auto* dst16 = reinterpret_cast<uint16_t*>(dst);
+        for (uint64_t g = 0; g < full_groups; ++g) {
+            for (int dc = 0; dc < bc; ++dc) {
+                const uint64_t ch = o * inner_stride + ic0 + static_cast<uint64_t>(dc);
+                if (!DecodeSingleGroupDispatch(
+                        src_payload + ch * per_ch_packed + g * 32,
+                        src_payload + total_packed + (ch * per_ch_groups + g) * kMetaBytes,
+                        reinterpret_cast<uint8_t*>(tile16[dc]),
+                        64,
+                        dtype,
+                        isa)) {
+                    return false;
+                }
+            }
+            const uint64_t t0 = g * kGroupSize;
+            uint16_t* row_base = dst16 + (o * seq_len + t0) * inner_stride + ic0;
+            for (int dt = 0; dt < 64; ++dt) {
+                uint16_t* row = row_base + static_cast<uint64_t>(dt) * inner_stride;
+                for (int dc = 0; dc < bc; ++dc) {
+                    row[dc] = tile16[dc][dt];
+                }
+            }
+        }
+        if (rem > 0) {
+            for (int dc = 0; dc < bc; ++dc) {
+                const uint64_t ch = o * inner_stride + ic0 + static_cast<uint64_t>(dc);
+                if (!DecodeSingleGroupScalar(
+                        src_payload + ch * per_ch_packed + full_groups * 32,
+                        src_payload + total_packed + (ch * per_ch_groups + full_groups) * kMetaBytes,
+                        reinterpret_cast<uint8_t*>(tile16[dc]),
+                        rem,
+                        dtype)) {
+                    return false;
+                }
+            }
+            const uint64_t t0 = full_groups * kGroupSize;
+            uint16_t* row_base = dst16 + (o * seq_len + t0) * inner_stride + ic0;
+            for (int dt = 0; dt < rem; ++dt) {
+                uint16_t* row = row_base + static_cast<uint64_t>(dt) * inner_stride;
+                for (int dc = 0; dc < bc; ++dc) {
+                    row[dc] = tile16[dc][dt];
+                }
+            }
+        }
+    } else {
+        alignas(64) uint32_t tile32[16][80];
+        auto* dst32 = reinterpret_cast<uint32_t*>(dst);
+        for (uint64_t g = 0; g < full_groups; ++g) {
+            for (int dc = 0; dc < bc; ++dc) {
+                const uint64_t ch = o * inner_stride + ic0 + static_cast<uint64_t>(dc);
+                if (!DecodeSingleGroupDispatch(
+                        src_payload + ch * per_ch_packed + g * 32,
+                        src_payload + total_packed + (ch * per_ch_groups + g) * kMetaBytes,
+                        reinterpret_cast<uint8_t*>(tile32[dc]),
+                        64,
+                        dtype,
+                        isa)) {
+                    return false;
+                }
+            }
+            const uint64_t t0 = g * kGroupSize;
+            uint32_t* row_base = dst32 + (o * seq_len + t0) * inner_stride + ic0;
+            for (int dt = 0; dt < 64; ++dt) {
+                uint32_t* row = row_base + static_cast<uint64_t>(dt) * inner_stride;
+                for (int dc = 0; dc < bc; ++dc) {
+                    row[dc] = tile32[dc][dt];
+                }
+            }
+        }
+        if (rem > 0) {
+            for (int dc = 0; dc < bc; ++dc) {
+                const uint64_t ch = o * inner_stride + ic0 + static_cast<uint64_t>(dc);
+                if (!DecodeSingleGroupScalar(
+                        src_payload + ch * per_ch_packed + full_groups * 32,
+                        src_payload + total_packed + (ch * per_ch_groups + full_groups) * kMetaBytes,
+                        reinterpret_cast<uint8_t*>(tile32[dc]),
+                        rem,
+                        dtype)) {
+                    return false;
+                }
+            }
+            const uint64_t t0 = full_groups * kGroupSize;
+            uint32_t* row_base = dst32 + (o * seq_len + t0) * inner_stride + ic0;
+            for (int dt = 0; dt < rem; ++dt) {
+                uint32_t* row = row_base + static_cast<uint64_t>(dt) * inner_stride;
+                for (int dc = 0; dc < bc; ++dc) {
+                    row[dc] = tile32[dc][dt];
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Reusable std::thread pool with ZERO libgomp spin-wait storms & ZERO hot-path heap allocations
 class ZeroSpinWorkerPool {
 public:
     using TaskFn = void (*)(void*, uint64_t, uint64_t);
@@ -786,6 +1107,15 @@ public:
     static ZeroSpinWorkerPool& Instance() {
         static ZeroSpinWorkerPool* const pool = Create();
         return *pool;
+    }
+
+    void Warmup(int threads) {
+        const uint64_t nt = static_cast<uint64_t>(std::min(64, std::max(1, threads)));
+        if (nt <= 1) return;
+        State* s = EnsureState();
+        std::lock_guard<std::mutex> d_lk(s->dispatch_mu);
+        std::unique_lock<std::mutex> lk(s->mu);
+        EnsureWorkersLocked(s, nt);
     }
 
     template <typename Fn>
@@ -804,7 +1134,7 @@ public:
 
 private:
     struct State {
-        explicit State(uint64_t pid) : owner_pid(pid) {}
+        explicit State(uint64_t pid) : owner_pid(pid) { workers.reserve(64); }
         uint64_t owner_pid;
         std::mutex dispatch_mu, mu;
         std::condition_variable cv_work, cv_done;
@@ -850,32 +1180,36 @@ private:
         return cur;
     }
 
+    static void EnsureWorkersLocked(State* s, uint64_t nt) {
+        while (s->workers.size() < nt - 1) {
+            const uint64_t wid = s->workers.size() + 1;
+            const uint64_t init_gen = s->generation;
+            s->workers.emplace_back([s, wid, init_gen]() {
+                uint64_t seen = init_gen;
+                std::unique_lock<std::mutex> wlk(s->mu);
+                for (;;) {
+                    s->cv_work.wait(wlk, [&]() { return s->stop || s->generation != seen; });
+                    if (s->stop) return;
+                    seen = s->generation;
+                    const uint64_t cur_nt = s->active_threads;
+                    TaskFn cur_fn = s->fn;
+                    void* cur_ctx = s->ctx;
+                    wlk.unlock();
+                    if (wid < cur_nt && cur_fn) cur_fn(cur_ctx, wid, cur_nt);
+                    wlk.lock();
+                    if (--s->remaining == 0) s->cv_done.notify_one();
+                }
+            });
+        }
+    }
+
     void Dispatch(int threads, TaskFn fn, void* ctx) {
         const uint64_t nt = static_cast<uint64_t>(std::min(64, std::max(1, threads)));
         State* s = EnsureState();
         std::lock_guard<std::mutex> d_lk(s->dispatch_mu);
         {
             std::unique_lock<std::mutex> lk(s->mu);
-            while (s->workers.size() < nt - 1) {
-                const uint64_t wid = s->workers.size() + 1;
-                const uint64_t init_gen = s->generation;
-                s->workers.emplace_back([s, wid, init_gen]() {
-                    uint64_t seen = init_gen;
-                    std::unique_lock<std::mutex> wlk(s->mu);
-                    for (;;) {
-                        s->cv_work.wait(wlk, [&]() { return s->stop || s->generation != seen; });
-                        if (s->stop) return;
-                        seen = s->generation;
-                        const uint64_t cur_nt = s->active_threads;
-                        TaskFn cur_fn = s->fn;
-                        void* cur_ctx = s->ctx;
-                        wlk.unlock();
-                        if (wid < cur_nt && cur_fn) cur_fn(cur_ctx, wid, cur_nt);
-                        wlk.lock();
-                        if (--s->remaining == 0) s->cv_done.notify_one();
-                    }
-                });
-            }
+            EnsureWorkersLocked(s, nt);
             s->fn = fn;
             s->ctx = ctx;
             s->active_threads = nt;
@@ -891,24 +1225,466 @@ private:
     }
 };
 
-// Precomputed 256-entry IEEE 802.3 CRC32 table
-struct CrcTable {
-    uint32_t table[256]{};
-    constexpr CrcTable() {
+// Slicing-by-8 IEEE 802.3 CRC32 lookup table (8 KiB compile-time .rodata)
+struct CrcTableSlicing8 {
+    uint32_t table[8][256]{};
+    constexpr CrcTableSlicing8() {
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
             for (int k = 0; k < 8; ++k) {
                 c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
             }
-            table[i] = c;
+            table[0][i] = c;
+        }
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = table[0][i];
+            for (int s = 1; s < 8; ++s) {
+                c = table[0][c & 0xffu] ^ (c >> 8);
+                table[s][i] = c;
+            }
         }
     }
 };
-constexpr CrcTable kCrcTable{};
+constexpr CrcTableSlicing8 kCrcTable{};
+
+uint32_t ComputeCrc32Fast(const uint8_t* p, size_t size) {
+    uint32_t crc = 0xffffffffu;
+    size_t i = 0;
+    while (i + 8 <= size) {
+        const uint32_t lo = LoadLe32(p + i) ^ crc;
+        const uint32_t hi = LoadLe32(p + i + 4);
+        crc = kCrcTable.table[7][lo & 0xffu] ^
+              kCrcTable.table[6][(lo >> 8) & 0xffu] ^
+              kCrcTable.table[5][(lo >> 16) & 0xffu] ^
+              kCrcTable.table[4][(lo >> 24) & 0xffu] ^
+              kCrcTable.table[3][hi & 0xffu] ^
+              kCrcTable.table[2][(hi >> 8) & 0xffu] ^
+              kCrcTable.table[1][(hi >> 16) & 0xffu] ^
+              kCrcTable.table[0][(hi >> 24) & 0xffu];
+        i += 8;
+    }
+    for (; i < size; ++i) {
+        crc = kCrcTable.table[0][(crc ^ p[i]) & 0xffu] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
+// Flat paged BF16 keys keep the G64-O1 base stream. A bit per value selects
+// the nearer half-bin centre (+/- scale/4). Preserve endpoints and the outlier.
+// Its unused bit enables the plane only if it reduces squared error before BF16 rounding.
+inline uint64_t RefinedBytes(uint64_t count) {
+    return PayloadBytes(count) + (count + 7) / 8;
+}
+
+template <bool Encode>
+bool RefinePagedKeys(const uint8_t* src, uint8_t* dst, uint64_t count, int threads, int isa) {
+    const uint64_t groups = GroupCount(count);
+    std::atomic<bool> valid{true};
+    ZeroSpinWorkerPool::Instance().Run(groups >= kMinParallelGroups ? threads : 1,
+        [&](uint64_t tid, uint64_t nt) {
+        for (uint64_t g = groups * tid / nt; g < groups * (tid + 1) / nt; ++g) {
+            const uint64_t base = g * kGroupSize;
+            const int n = static_cast<int>(std::min<uint64_t>(kGroupSize, count - base));
+            const auto* packed = Encode ? dst : src;
+            const auto* meta = packed + PackedBytes(count) + g * kMetaBytes;
+            const uint64_t offset = PayloadBytes(count) + base / 8;
+            const int bytes = (n + 7) / 8;
+            if constexpr (Encode) {
+                EncodeFlatGroup(src, dst, count, 1, g, isa);
+                std::memset(dst + offset, 0, bytes);
+            } else if (!DecodeFlatGroup(src, dst, count, 1, g, isa)) {
+                valid.store(false, std::memory_order_relaxed);
+                return;
+            }
+            const int outlier = meta[12];
+            if (outlier >= n) {
+                valid.store(false, std::memory_order_relaxed);
+                return;
+            }
+            const auto* bits = packed + offset;
+            if (!Encode && !(bits[outlier / 8] & (1u << (outlier % 8)))) continue;
+            float scale, lo;
+            std::memcpy(&scale, meta, 4);
+            std::memcpy(&lo, meta + 4, 4);
+            if (scale == 0) continue;
+            double gain = 0;
+            for (int i = 0; i < n; ++i) {
+                const int q = (packed[base / 2 + i / 2] >> (4 * (i % 2))) & 15;
+                if (i == outlier || q == 0 || q == 15) continue;
+                const float center = lo + q * scale;
+                const uint8_t mask = static_cast<uint8_t>(1u << (i % 8));
+                if constexpr (Encode) {
+                    const float x = ReadElem(src, base + i, 1);
+                    if (x > center) dst[offset + i / 8] |= mask;
+                    const double error = std::abs(static_cast<double>(x) - center);
+                    gain += error - 0.125 * scale;
+                } else {
+                    const float shift = (bits[i / 8] & mask) ? 0.25f : -0.25f;
+                    WriteElem(dst, base + i, 1, center + shift * scale);
+                }
+            }
+            if constexpr (Encode) {
+                if (gain > 0) dst[offset + outlier / 8] |= 1u << (outlier % 8);
+            }
+        }
+    });
+    return valid.load(std::memory_order_relaxed);
+}
+
+// Stamp exact 64-byte little-endian MCKVHDR1 header matching `FrameHeader.to_bytes()` bit-for-bit
+inline void StampMckvhdr1Header(
+    uint8_t* dst,
+    uint8_t dtype_code,
+    uint8_t flags,
+    uint32_t codec_id_tag,
+    uint64_t element_count,
+    uint64_t payload_bytes,
+    uint32_t payload_crc32,
+    uint16_t group_size,
+    uint8_t state_kind_code,
+    uint8_t component_code,
+    const uint32_t dims[4]) {
+    std::memcpy(dst, "MCKVHDR1", 8);
+    StoreLe16(dst + 8, (flags >> 6) ? kExtendedVersion : 1u);
+    dst[10] = dtype_code;
+    dst[11] = flags;
+    StoreLe32(dst + 12, codec_id_tag);
+    StoreLe64(dst + 16, element_count);
+    StoreLe64(dst + 24, payload_bytes);
+    StoreLe32(dst + 32, kFrameHeaderBytes);
+    StoreLe32(dst + 36, payload_crc32);
+    StoreLe16(dst + 40, group_size == 0 ? uint16_t{64} : group_size);
+    dst[42] = state_kind_code;
+    dst[43] = component_code;
+    StoreLe32(dst + 44, dims[0]);
+    StoreLe32(dst + 48, dims[1]);
+    StoreLe32(dst + 52, dims[2]);
+    StoreLe32(dst + 56, dims[3]);
+    const uint32_t h_crc = ComputeCrc32Fast(dst, 60);
+    StoreLe32(dst + 60, h_crc);
+}
+
+void ExecuteSingleEncodeFrameJob(KvsG64EncodeJob& job, int inner_threads, int isa) {
+    if (job.dtype_code < 1 || job.dtype_code > 3) {
+        job.out_status = -1;
+        return;
+    }
+    if (job.element_count > 0 && (!job.src_raw || !job.dst_frame)) {
+        job.out_status = -1;
+        return;
+    }
+    if (!job.dst_frame) {
+        job.out_status = -1;
+        return;
+    }
+
+    const bool refine = job.refine_k != 0;
+    if (job.element_count > UINT64_MAX / 4 ||
+        (refine && (job.strided_channel_major || job.dtype_code != 1 ||
+                    job.state_kind_code != 0 || job.component_code != 0))) {
+        job.out_status = -1;
+        return;
+    }
+    const uint64_t raw_bytes = job.element_count * ElemBytes(job.dtype_code);
+    const bool want_strided = (job.strided_channel_major != 0) &&
+                              (job.outer_count > 0) &&
+                              (job.seq_len > 0) &&
+                              (job.inner_stride > 0) &&
+                              (job.outer_count * job.seq_len * job.inner_stride == job.element_count);
+    const uint64_t comp_bytes = want_strided
+                                    ? StridedPayloadBytes(job.outer_count * job.inner_stride, job.seq_len)
+                                    : (refine ? RefinedBytes(job.element_count) : PayloadBytes(job.element_count));
+
+    // T1 rule: auto-downgrade to raw-passthrough when short sequence or encoded >= raw_bytes
+    const bool use_raw = (job.force_passthrough != 0) ||
+                         (job.element_count == 0) ||
+                         (comp_bytes >= raw_bytes);
+
+    auto* dst = static_cast<uint8_t*>(job.dst_frame);
+    if (use_raw) {
+        const uint64_t total = kFrameHeaderBytes + raw_bytes;
+        if (job.dst_capacity < total) {
+            job.out_status = -3;
+            return;
+        }
+        if (raw_bytes > 0) {
+            std::memcpy(dst + kFrameHeaderBytes, job.src_raw, static_cast<size_t>(raw_bytes));
+        }
+        const uint32_t pcrc = (job.validate_crc != 0)
+                                  ? ComputeCrc32Fast(dst + kFrameHeaderBytes, static_cast<size_t>(raw_bytes))
+                                  : 0u;
+        const uint8_t flags = static_cast<uint8_t>(
+            kFlagRawPassthrough | (job.validate_crc != 0 ? kFlagCrc32Present : 0u));
+        StampMckvhdr1Header(
+            dst,
+            job.dtype_code,
+            flags,
+            job.codec_id_tag,
+            job.element_count,
+            raw_bytes,
+            pcrc,
+            job.group_size,
+            job.state_kind_code,
+            job.component_code,
+            job.dims);
+        job.out_written_bytes = total;
+        job.out_status = 0;
+        return;
+    }
+
+    const uint64_t total = kFrameHeaderBytes + comp_bytes;
+    if (job.dst_capacity < total) {
+        job.out_status = -3;
+        return;
+    }
+    uint8_t* payload = dst + kFrameHeaderBytes;
+    int rc = 0;
+    uint8_t flags = kFlagAsymOutlier | (job.validate_crc != 0 ? kFlagCrc32Present : 0u);
+    if (want_strided) {
+        rc = kvs_int4_g64_encode_strided_raw(
+            job.src_raw,
+            job.outer_count,
+            job.seq_len,
+            job.inner_stride,
+            job.dtype_code,
+            payload,
+            comp_bytes,
+            inner_threads,
+            isa);
+        flags = static_cast<uint8_t>(
+            flags | kFlagAxisTransposed | ((job.token_axis_enc & 0x3u) << 6));
+    } else if (refine) {
+        flags |= kFlagKResidual;
+        if (!RefinePagedKeys<true>(static_cast<const uint8_t*>(job.src_raw), payload,
+                                   job.element_count, inner_threads, isa)) rc = -4;
+    } else {
+        rc = kvs_int4_g64_encode_raw(
+            job.src_raw,
+            job.element_count,
+            job.dtype_code,
+            payload,
+            comp_bytes,
+            inner_threads,
+            isa);
+    }
+    if (rc != 0) {
+        job.out_status = rc;
+        return;
+    }
+    const uint32_t pcrc = (job.validate_crc != 0)
+                              ? ComputeCrc32Fast(payload, static_cast<size_t>(comp_bytes))
+                              : 0u;
+    StampMckvhdr1Header(
+        dst,
+        job.dtype_code,
+        flags,
+        job.codec_id_tag,
+        job.element_count,
+        comp_bytes,
+        pcrc,
+        job.group_size,
+        job.state_kind_code,
+        job.component_code,
+        job.dims);
+    job.out_written_bytes = total;
+    job.out_status = 0;
+}
+
+void ExecuteSingleDecodeFrameJob(KvsG64DecodeJob& job, int inner_threads, int isa) {
+    if (!job.src_frame || job.src_frame_bytes < kFrameHeaderBytes) {
+        job.out_status = -4;
+        return;
+    }
+    const auto* frm = static_cast<const uint8_t*>(job.src_frame);
+    if (std::memcmp(frm, "MCKVHDR1", 8) != 0) {
+        job.out_status = -4;
+        return;
+    }
+    const uint16_t version = LoadLe16(frm + 8);
+    if (version != 1u && version != kExtendedVersion) {
+        job.out_status = -4;
+        return;
+    }
+    const uint32_t hdr_crc = LoadLe32(frm + 60);
+    if (ComputeCrc32Fast(frm, 60) != hdr_crc) {
+        job.out_status = -4;
+        return;
+    }
+    const uint8_t dtype_code = frm[10];
+    const uint8_t flags = frm[11];
+    const uint32_t c_tag = LoadLe32(frm + 12);
+    const uint64_t elem_count = LoadLe64(frm + 16);
+    const uint64_t payload_bytes = LoadLe64(frm + 24);
+    const uint32_t payload_offset = LoadLe32(frm + 32);
+    const uint32_t payload_crc = LoadLe32(frm + 36);
+    const uint8_t sk_code = frm[42];
+    const uint8_t comp_code = frm[43];
+
+    const bool refined = version == kExtendedVersion && !(flags & kFlagAxisTransposed);
+    const uint8_t base_flags = flags & ~(kFlagCrc32Present | 0xc0u);
+    if (version == kExtendedVersion) {
+        if (comp_code != 0 || LoadLe16(frm + 40) != 64 || !(flags >> 6) ||
+            (refined ? (base_flags != kFlagAsymOutlier || (flags >> 6) != 1 ||
+                        dtype_code != 1 || sk_code != 0)
+                     : (base_flags != (kFlagAsymOutlier | kFlagAxisTransposed)))) {
+            job.out_status = -4;
+            return;
+        }
+    } else if ((flags >> 6) && !(flags & kFlagAxisTransposed)) {
+        job.out_status = -4;
+        return;
+    }
+    if (sk_code > 2 || comp_code > 3) {
+        job.out_status = -4;
+        return;
+    }
+    if (payload_offset < kFrameHeaderBytes ||
+        payload_offset > job.src_frame_bytes ||
+        payload_bytes != job.src_frame_bytes - payload_offset) {
+        job.out_status = -4;
+        return;
+    }
+    const bool tag_ok = (c_tag == job.primary_codec_tag) ||
+                        (job.alt_codec_tag_0 != 0 && c_tag == job.alt_codec_tag_0) ||
+                        (job.alt_codec_tag_1 != 0 && c_tag == job.alt_codec_tag_1);
+    if (!tag_ok) {
+        job.out_status = -5;  // Let Python check extended alternatives or raise FormatMismatchError
+        return;
+    }
+    if (dtype_code < 1 || dtype_code > 3) {
+        job.out_status = -5;  // Non-G64 dtype (e.g. fp8_e4m3), let Python general decoder handle
+        return;
+    }
+    if (job.expected_dtype_code != 0 && dtype_code != job.expected_dtype_code) {
+        job.out_status = -4;
+        return;
+    }
+    if (job.expected_element_count != 0 && elem_count != job.expected_element_count) {
+        job.out_status = -4;
+        return;
+    }
+
+    uint32_t dims[4] = {0, 0, 0, 0};
+    int ndim = 0;
+    uint64_t dim_prod = 1;
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t d = LoadLe32(frm + 44 + 4 * k);
+        if (d > 0) {
+            if (dim_prod > elem_count / d) {
+                job.out_status = -4;
+                return;
+            }
+            dims[ndim++] = d;
+            dim_prod *= static_cast<uint64_t>(d);
+        }
+    }
+    if (ndim > 0 && dim_prod != elem_count) {
+        job.out_status = -4;
+        return;
+    }
+
+    if (elem_count > job.dst_capacity / ElemBytes(dtype_code)) {
+        job.out_status = -3;
+        return;
+    }
+    const uint64_t out_bytes = elem_count * ElemBytes(dtype_code);
+    if (out_bytes > 0 && !job.dst_raw) {
+        job.out_status = -1;
+        return;
+    }
+
+    const uint8_t* payload = frm + payload_offset;
+    if (job.validate_crc != 0 && (flags & kFlagCrc32Present) != 0) {
+        if (ComputeCrc32Fast(payload, static_cast<size_t>(payload_bytes)) != payload_crc) {
+            job.out_status = -4;
+            return;
+        }
+    }
+
+    if ((flags & kFlagRawPassthrough) != 0) {
+        if (payload_bytes != out_bytes) {
+            job.out_status = -4;
+            return;
+        }
+        if (out_bytes > 0) {
+            std::memcpy(job.dst_raw, payload, static_cast<size_t>(out_bytes));
+        }
+        job.out_decoded_bytes = out_bytes;
+        job.out_status = 0;
+        return;
+    }
+
+    if ((flags & kFlagAsymOutlier) == 0) {
+        job.out_status = -5;  // Delegate non-G64-O1 frame to Python general pipeline
+        return;
+    }
+
+    if ((flags & kFlagAxisTransposed) != 0) {
+        if (ndim < 2) {
+            job.out_status = -4;
+            return;
+        }
+        const uint8_t enc_ax = (flags >> 6) & 0x3u;
+        if (enc_ax == 0) {
+            job.out_status = -5;  // Delegate the previous flat/padded wire layout.
+            return;
+        }
+        const int ax = static_cast<int>(enc_ax - 1u);
+        if (ax >= ndim - 1) {
+            job.out_status = -4;
+            return;
+        }
+        uint64_t outer = 1;
+        for (int k = 0; k < ax; ++k) outer *= static_cast<uint64_t>(dims[k]);
+        const uint64_t seq_len = static_cast<uint64_t>(dims[ax]);
+        uint64_t inner = 1;
+        for (int k = ax + 1; k < ndim; ++k) inner *= static_cast<uint64_t>(dims[k]);
+        const int rc = kvs_int4_g64_decode_strided_raw(
+            payload,
+            payload_bytes,
+            outer,
+            seq_len,
+            inner,
+            dtype_code,
+            job.dst_raw,
+            job.dst_capacity,
+            inner_threads,
+            isa);
+        job.out_status = (rc == 0) ? 0 : -4;
+        if (rc == 0) job.out_decoded_bytes = out_bytes;
+        return;
+    }
+
+    if (refined) {
+        if (payload_bytes != RefinedBytes(elem_count) ||
+            !RefinePagedKeys<false>(payload, static_cast<uint8_t*>(job.dst_raw),
+                                     elem_count, inner_threads, isa)) {
+            job.out_status = -4;
+            return;
+        }
+        job.out_status = 0;
+        job.out_decoded_bytes = out_bytes;
+        return;
+    }
+
+    const int rc = kvs_int4_g64_decode_raw(
+        payload,
+        payload_bytes,
+        elem_count,
+        dtype_code,
+        job.dst_raw,
+        job.dst_capacity,
+        inner_threads,
+        isa);
+    job.out_status = (rc == 0) ? 0 : -4;
+    if (rc == 0) job.out_decoded_bytes = out_bytes;
+}
 
 }  // namespace
 
 extern "C" {
+
+int kvs_cpu_frame_version(void) { return kExtendedVersion; }
 
 int kvs_cpu_is_isa_supported(int isa) {
     if (isa == kIsaScalar) return 1;
@@ -944,8 +1720,18 @@ const char* kvs_cpu_isa_name(int isa) {
     }
 }
 
+int kvs_cpu_pool_warmup(int threads) {
+    if (threads < 1) return -1;
+    ZeroSpinWorkerPool::Instance().Warmup(threads);
+    return 0;
+}
+
 uint64_t kvs_int4_g64_payload_bytes(uint64_t element_count) {
     return PayloadBytes(element_count);
+}
+
+uint64_t kvs_int4_g64_strided_payload_bytes(uint64_t total_channels, uint64_t seq_len) {
+    return StridedPayloadBytes(total_channels, seq_len);
 }
 
 int kvs_int4_g64_encode_raw(
@@ -976,7 +1762,51 @@ int kvs_int4_g64_encode_raw(
         const uint64_t start = tid * per + std::min(tid, extra);
         const uint64_t end = start + per + (tid < extra ? 1u : 0u);
         for (uint64_t g = start; g < end; ++g) {
-            EncodeGroupDispatch(src, dst, element_count, dtype_code, g, isa);
+            EncodeFlatGroup(src, dst, element_count, dtype_code, g, isa);
+        }
+    });
+    return 0;
+}
+
+int kvs_int4_g64_encode_strided_raw(
+    const void* src_raw,
+    uint64_t outer_count,
+    uint64_t seq_len,
+    uint64_t inner_stride,
+    int dtype_code,
+    void* dst_payload,
+    uint64_t dst_capacity,
+    int threads,
+    int isa) {
+    if (dtype_code < 1 || dtype_code > 3) return -1;
+    if (isa < 0) isa = kvs_cpu_default_isa();
+    if (!kvs_cpu_is_isa_supported(isa)) return -2;
+    const uint64_t total_channels = outer_count * inner_stride;
+    const uint64_t needed = StridedPayloadBytes(total_channels, seq_len);
+    if (dst_capacity < needed) return -3;
+    if (total_channels == 0 || seq_len == 0) return 0;
+    if (!src_raw || !dst_payload) return -1;
+
+    const uint64_t ic_strips = inner_stride == 1 ? 1u : (inner_stride + 15u) / 16u;
+    const uint64_t total_strips = outer_count * ic_strips;
+    const uint64_t total_groups = total_channels * GroupCount(seq_len);
+    const int use_t = (threads > 1 && total_groups >= kMinParallelGroups && total_strips > 1)
+                          ? static_cast<int>(std::min<uint64_t>(threads, total_strips))
+                          : 1;
+    const auto* src = static_cast<const uint8_t*>(src_raw);
+    auto* dst = static_cast<uint8_t*>(dst_payload);
+
+    ZeroSpinWorkerPool::Instance().Run(use_t, [&](uint64_t tid, uint64_t nt) {
+        const uint64_t per = total_strips / nt, extra = total_strips % nt;
+        const uint64_t start = tid * per + std::min(tid, extra);
+        const uint64_t end = start + per + (tid < extra ? 1u : 0u);
+        for (uint64_t s = start; s < end; ++s) {
+            const uint64_t o = s / ic_strips;
+            const uint64_t ic0 = inner_stride == 1 ? 0u : (s % ic_strips) * 16u;
+            const int bc = inner_stride == 1
+                               ? 1
+                               : static_cast<int>(std::min<uint64_t>(16u, inner_stride - ic0));
+            EncodeStridedStrip(src, dst, outer_count, seq_len, inner_stride, dtype_code, isa, o, ic0, bc);
         }
     });
     return 0;
@@ -997,9 +1827,16 @@ int kvs_int4_g64_encode_batch_raw(
     if (isa < 0) isa = kvs_cpu_default_isa();
     if (!kvs_cpu_is_isa_supported(isa)) return -2;
 
-    std::vector<int> valid_items;
-    valid_items.reserve(static_cast<size_t>(count));
+    int stack_valid[512];
+    std::vector<int> heap_valid;
+    int* valid_ptr = stack_valid;
+    if (count > 512) {
+        heap_valid.resize(static_cast<size_t>(count));
+        valid_ptr = heap_valid.data();
+    }
+    int valid_n = 0;
     uint64_t total_groups = 0;
+
     for (int i = 0; i < count; ++i) {
         const int dt = dtype_codes[i];
         const uint64_t ec = element_counts[i];
@@ -1018,31 +1855,34 @@ int kvs_int4_g64_encode_batch_raw(
         }
         out_statuses[i] = 0;
         if (ec > 0) {
-            valid_items.push_back(i);
+            valid_ptr[valid_n++] = i;
             total_groups += GroupCount(ec);
         }
     }
-    if (valid_items.empty()) return 0;
+    if (valid_n == 0) return 0;
 
     const int use_t = (threads > 1 && total_groups >= kMinParallelGroups)
-                          ? static_cast<int>(std::min<size_t>(static_cast<size_t>(threads),
-                                                              static_cast<size_t>(total_groups)))
+                          ? static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(threads), total_groups))
                           : 1;
-    if (use_t > 1 && valid_items.size() >= static_cast<size_t>(use_t)) {
-        ZeroSpinWorkerPool::Instance().Run(use_t, [&](uint64_t tid, uint64_t nt) {
-            for (size_t k = tid; k < valid_items.size(); k += nt) {
-                const int idx = valid_items[k];
+    if (use_t > 1 && valid_n >= use_t) {
+        std::atomic<int> cursor{0};
+        ZeroSpinWorkerPool::Instance().Run(use_t, [&](uint64_t, uint64_t) {
+            for (;;) {
+                const int k = cursor.fetch_add(1, std::memory_order_relaxed);
+                if (k >= valid_n) break;
+                const int idx = valid_ptr[k];
                 const uint64_t ec = element_counts[idx];
                 const uint64_t groups = GroupCount(ec);
                 const auto* s = static_cast<const uint8_t*>(src_raws[idx]);
                 auto* d = static_cast<uint8_t*>(dst_payloads[idx]);
                 for (uint64_t g = 0; g < groups; ++g) {
-                    EncodeGroupDispatch(s, d, ec, dtype_codes[idx], g, isa);
+                    EncodeFlatGroup(s, d, ec, dtype_codes[idx], g, isa);
                 }
             }
         });
     } else {
-        for (int idx : valid_items) {
+        for (int k = 0; k < valid_n; ++k) {
+            const int idx = valid_ptr[k];
             out_statuses[idx] = kvs_int4_g64_encode_raw(
                 src_raws[idx], element_counts[idx], dtype_codes[idx],
                 dst_payloads[idx], dst_capacities[idx], use_t, isa);
@@ -1083,7 +1923,60 @@ int kvs_int4_g64_decode_raw(
         const uint64_t start = tid * per + std::min(tid, extra);
         const uint64_t end = start + per + (tid < extra ? 1u : 0u);
         for (uint64_t g = start; g < end; ++g) {
-            if (!DecodeGroupDispatch(src, dst, element_count, dtype_code, g, isa)) {
+            if (!DecodeFlatGroup(src, dst, element_count, dtype_code, g, isa)) {
+                bad_meta.store(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    });
+    return bad_meta.load(std::memory_order_relaxed) ? -5 : 0;
+}
+
+int kvs_int4_g64_decode_strided_raw(
+    const void* src_payload,
+    uint64_t src_bytes,
+    uint64_t outer_count,
+    uint64_t seq_len,
+    uint64_t inner_stride,
+    int dtype_code,
+    void* dst_raw,
+    uint64_t dst_capacity,
+    int threads,
+    int isa) {
+    if (dtype_code < 1 || dtype_code > 3) return -1;
+    if (isa < 0) isa = kvs_cpu_default_isa();
+    if (!kvs_cpu_is_isa_supported(isa)) return -2;
+    const uint64_t total_channels = outer_count * inner_stride;
+    const uint64_t expected_src = StridedPayloadBytes(total_channels, seq_len);
+    if (src_bytes != expected_src) return -4;
+    const uint64_t elem_count = total_channels * seq_len;
+    const uint64_t out_bytes = elem_count * ElemBytes(dtype_code);
+    if (dst_capacity < out_bytes) return -3;
+    if (elem_count == 0) return 0;
+    if (!src_payload || !dst_raw) return -1;
+
+    const uint64_t ic_strips = inner_stride == 1 ? 1u : (inner_stride + 15u) / 16u;
+    const uint64_t total_strips = outer_count * ic_strips;
+    const uint64_t total_groups = total_channels * GroupCount(seq_len);
+    const int use_t = (threads > 1 && total_groups >= kMinParallelGroups && total_strips > 1)
+                          ? static_cast<int>(std::min<uint64_t>(threads, total_strips))
+                          : 1;
+    const auto* src = static_cast<const uint8_t*>(src_payload);
+    auto* dst = static_cast<uint8_t*>(dst_raw);
+    std::atomic<int> bad_meta{0};
+
+    ZeroSpinWorkerPool::Instance().Run(use_t, [&](uint64_t tid, uint64_t nt) {
+        const uint64_t per = total_strips / nt, extra = total_strips % nt;
+        const uint64_t start = tid * per + std::min(tid, extra);
+        const uint64_t end = start + per + (tid < extra ? 1u : 0u);
+        for (uint64_t s = start; s < end; ++s) {
+            if (bad_meta.load(std::memory_order_relaxed)) return;
+            const uint64_t o = s / ic_strips;
+            const uint64_t ic0 = inner_stride == 1 ? 0u : (s % ic_strips) * 16u;
+            const int bc = inner_stride == 1
+                               ? 1
+                               : static_cast<int>(std::min<uint64_t>(16u, inner_stride - ic0));
+            if (!DecodeStridedStrip(src, dst, outer_count, seq_len, inner_stride, dtype_code, isa, o, ic0, bc)) {
                 bad_meta.store(1, std::memory_order_relaxed);
                 return;
             }
@@ -1108,8 +2001,14 @@ int kvs_int4_g64_decode_batch_raw(
     if (isa < 0) isa = kvs_cpu_default_isa();
     if (!kvs_cpu_is_isa_supported(isa)) return -2;
 
-    std::vector<int> valid_items;
-    valid_items.reserve(static_cast<size_t>(count));
+    int stack_valid[512];
+    std::vector<int> heap_valid;
+    int* valid_ptr = stack_valid;
+    if (count > 512) {
+        heap_valid.resize(static_cast<size_t>(count));
+        valid_ptr = heap_valid.data();
+    }
+    int valid_n = 0;
     uint64_t total_groups = 0;
 
     for (int i = 0; i < count; ++i) {
@@ -1133,26 +2032,28 @@ int kvs_int4_g64_decode_batch_raw(
         }
         out_statuses[i] = 0;
         if (ec > 0) {
-            valid_items.push_back(i);
+            valid_ptr[valid_n++] = i;
             total_groups += GroupCount(ec);
         }
     }
-    if (valid_items.empty()) return 0;
+    if (valid_n == 0) return 0;
 
     const int use_t = (threads > 1 && total_groups >= kMinParallelGroups)
-                          ? static_cast<int>(std::min<size_t>(static_cast<size_t>(threads),
-                                                              static_cast<size_t>(total_groups)))
+                          ? static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(threads), total_groups))
                           : 1;
-    if (use_t > 1 && valid_items.size() >= static_cast<size_t>(use_t)) {
-        ZeroSpinWorkerPool::Instance().Run(use_t, [&](uint64_t tid, uint64_t nt) {
-            for (size_t k = tid; k < valid_items.size(); k += nt) {
-                const int idx = valid_items[k];
+    if (use_t > 1 && valid_n >= use_t) {
+        std::atomic<int> cursor{0};
+        ZeroSpinWorkerPool::Instance().Run(use_t, [&](uint64_t, uint64_t) {
+            for (;;) {
+                const int k = cursor.fetch_add(1, std::memory_order_relaxed);
+                if (k >= valid_n) break;
+                const int idx = valid_ptr[k];
                 const uint64_t ec = element_counts[idx];
                 const uint64_t groups = GroupCount(ec);
                 const auto* s = static_cast<const uint8_t*>(src_payloads[idx]);
                 auto* d = static_cast<uint8_t*>(dst_raws[idx]);
                 for (uint64_t g = 0; g < groups; ++g) {
-                    if (!DecodeGroupDispatch(s, d, ec, dtype_codes[idx], g, isa)) {
+                    if (!DecodeFlatGroup(s, d, ec, dtype_codes[idx], g, isa)) {
                         out_statuses[idx] = -5;
                         break;
                     }
@@ -1160,7 +2061,8 @@ int kvs_int4_g64_decode_batch_raw(
             }
         });
     } else {
-        for (int idx : valid_items) {
+        for (int k = 0; k < valid_n; ++k) {
+            const int idx = valid_ptr[k];
             out_statuses[idx] = kvs_int4_g64_decode_raw(
                 src_payloads[idx], src_bytes_arr[idx], element_counts[idx],
                 dtype_codes[idx], dst_raws[idx], dst_capacities[idx], use_t, isa);
@@ -1169,13 +2071,73 @@ int kvs_int4_g64_decode_batch_raw(
     return 0;
 }
 
-uint32_t kvs_crc32(const void* data, size_t size) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    uint32_t crc = 0xffffffffu;
-    for (size_t i = 0; i < size; ++i) {
-        crc = kCrcTable.table[(crc ^ p[i]) & 0xffu] ^ (crc >> 8);
+int kvs_int4_g64_encode_frames_batch(
+    int count,
+    KvsG64EncodeJob* jobs,
+    int threads,
+    int isa) {
+    if (count < 0) return -1;
+    if (count == 0) return 0;
+    if (!jobs) return -1;
+    if (isa < 0) isa = kvs_cpu_default_isa();
+    if (!kvs_cpu_is_isa_supported(isa)) return -2;
+
+    uint64_t total_elems = 0;
+    for (int i = 0; i < count; ++i) {
+        total_elems += jobs[i].element_count;
     }
-    return ~crc;
+    const int use_t = (threads > 1 && total_elems >= kMinParallelGroups * kGroupSize)
+                          ? std::min(64, threads)
+                          : 1;
+    if (use_t > 1 && count >= use_t) {
+        std::atomic<int> cursor{0};
+        ZeroSpinWorkerPool::Instance().Run(use_t, [&](uint64_t, uint64_t) {
+            for (;;) {
+                const int idx = cursor.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= count) break;
+                ExecuteSingleEncodeFrameJob(jobs[idx], 1, isa);
+            }
+        });
+    } else {
+        for (int i = 0; i < count; ++i) {
+            ExecuteSingleEncodeFrameJob(jobs[i], use_t, isa);
+        }
+    }
+    return 0;
+}
+
+int kvs_int4_g64_decode_frames_batch(
+    int count,
+    KvsG64DecodeJob* jobs,
+    int threads,
+    int isa) {
+    if (count < 0) return -1;
+    if (count == 0) return 0;
+    if (!jobs) return -1;
+    if (isa < 0) isa = kvs_cpu_default_isa();
+    if (!kvs_cpu_is_isa_supported(isa)) return -2;
+
+    const int use_t = (threads > 1) ? std::min(64, threads) : 1;
+    if (use_t > 1 && count >= use_t) {
+        std::atomic<int> cursor{0};
+        ZeroSpinWorkerPool::Instance().Run(use_t, [&](uint64_t, uint64_t) {
+            for (;;) {
+                const int idx = cursor.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= count) break;
+                ExecuteSingleDecodeFrameJob(jobs[idx], 1, isa);
+            }
+        });
+    } else {
+        for (int i = 0; i < count; ++i) {
+            ExecuteSingleDecodeFrameJob(jobs[i], use_t, isa);
+        }
+    }
+    return 0;
+}
+
+uint32_t kvs_crc32(const void* data, size_t size) {
+    if (!data || size == 0) return 0u;
+    return ComputeCrc32Fast(static_cast<const uint8_t*>(data), size);
 }
 
 int kvs_fwht_f32(
@@ -1338,14 +2300,14 @@ int kvs_fp8_e4m3_encode_f32(
             float ax = std::abs(x);
             if (!std::isfinite(ax)) ax = 448.0f;
             if (ax > 448.0f) ax = 448.0f;
-            if (ax < 0.015625f) {  // 2^-6
+            if (ax < 0.015625f) {
                 int sub = static_cast<int>(std::nearbyint(ax * 512.0f));
                 if (sub < 0) sub = 0;
                 if (sub > 7) sub = 7;
                 dst_u8[i] = static_cast<uint8_t>(sign | static_cast<uint8_t>(sub));
             } else {
                 int exp_u = 0;
-                float frac = std::frexp(ax, &exp_u);  // ax = frac * 2^exp_u, frac in [0.5, 1)
+                float frac = std::frexp(ax, &exp_u);
                 frac *= 2.0f;
                 --exp_u;
                 int exp_b = exp_u + 7;
@@ -1357,7 +2319,7 @@ int kvs_fp8_e4m3_encode_f32(
                 if (exp_b <= 0) {
                     dst_u8[i] = sign;
                 } else if (exp_b > 15 || (exp_b == 15 && mant > 6)) {
-                    dst_u8[i] = static_cast<uint8_t>(sign | 0x7eu);  // 448.0
+                    dst_u8[i] = static_cast<uint8_t>(sign | 0x7eu);
                 } else {
                     dst_u8[i] = static_cast<uint8_t>(sign | (static_cast<uint8_t>(exp_b) << 3) | static_cast<uint8_t>(mant));
                 }

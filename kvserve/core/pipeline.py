@@ -19,7 +19,9 @@ from .header import (
     FLAG_CRC32_PRESENT,
     FLAG_LOWRANK_FACTOR,
     FLAG_RAW_PASSTHROUGH,
+    FORMAT_VERSION,
     FRAME_HEADER_BYTES,
+    G64_EXTENDED_VERSION,
     FrameHeader,
     codec_tag,
 )
@@ -56,89 +58,23 @@ def decode_int4_g64_into(*args: Any, **kwargs: Any) -> int:
     return _simd().decode_int4_g64_into(*args, **kwargs)
 
 
+def _fast_crc32(mv: memoryview | bytes | bytearray) -> int:
+    return _simd().fast_crc32(mv)
+
+
 def _np():
     import numpy as np
 
     return np
 
 
-def _pick_token_axis(shape: tuple[int, ...]) -> int:
-    """Deterministic pure-shape token-axis selector (100% invertible from `hdr.shape` alone)."""
+def _pick_token_axis_legacy(shape: tuple[int, ...]) -> int:
+    """Legacy fallback token-axis selector when header bits 6..7 are 0."""
     if len(shape) <= 2:
         return 0
     if len(shape) == 3:
         return 1 if shape[1] > shape[0] else 0
     return 2 if shape[2] >= shape[1] else 1
-
-
-def _channel_padded_elems(shape: tuple[int, ...]) -> tuple[int, int, int, int]:
-    """Return `(token_axis, t_len, padded_t, padded_elems)` for per-channel Group64 alignment."""
-    ax = _pick_token_axis(shape)
-    t_len = int(shape[ax])
-    total = 1
-    for d in shape:
-        total *= int(d)
-    rows = total // max(1, t_len)
-    padded_t = ((t_len + 63) // 64) * 64 if t_len >= 32 else t_len
-    return ax, t_len, padded_t, rows * padded_t
-
-
-def _transpose_raw_words(
-    raw_mv: memoryview,
-    shape: tuple[int, ...],
-    itemsize: int,
-    ax: int,
-    dtype: str = "bf16",
-) -> tuple[bytes, int]:
-    """Swap `(ax, -1)` into channel-major `(rows, t_len)` and align each channel to Group64 when `t_len >= 32`."""
-    np = _np()
-    dt = "<u2" if itemsize == 2 else ("<u4" if itemsize == 4 else "u1")
-    arr = np.frombuffer(raw_mv, dtype=dt).reshape(shape)
-    swapped = np.ascontiguousarray(np.swapaxes(arr, ax, -1))
-    _, t_len, padded_t, padded_elems = _channel_padded_elems(shape)
-    rows = swapped.size // t_len
-    if padded_t == t_len:
-        return swapped.tobytes(), swapped.size
-
-    mat = swapped.reshape(rows, t_len)
-    padded = np.empty((rows, padded_t), dtype=dt)
-    padded[:, :t_len] = mat
-    rem = t_len - (t_len // 64) * 64
-    tail = mat[:, t_len - rem : t_len]
-    if rem <= 2:
-        # Repeat slot 0 so m=1 has zero range and m=2 preserves slot 1 as the exact single outlier.
-        pad_col = tail[:, 0:1]
-    else:
-        tri_raw = np.ascontiguousarray(np.stack([tail[:, 0], tail[:, rem // 2], tail[:, rem - 1]], axis=1))
-        tri_f32 = np.nan_to_num(_bytes_to_fp32(memoryview(tri_raw), dtype).reshape(rows, 3), copy=False)
-        med_idx = np.argsort(tri_f32, axis=1)[:, 1]
-        pad_col = tri_raw[np.arange(rows), med_idx][:, None]
-    padded[:, t_len:] = pad_col
-    return padded.tobytes(), padded_elems
-
-
-def _untranspose_raw_words_into(
-    transposed_mv: memoryview,
-    dst_mv: memoryview,
-    orig_shape: tuple[int, ...],
-    itemsize: int,
-    ax: int,
-    enc_t: int | None = None,
-) -> None:
-    np = _np()
-    dt = "<u2" if itemsize == 2 else ("<u4" if itemsize == 4 else "u1")
-    t_len = int(orig_shape[ax])
-    actual_t = int(enc_t) if enc_t is not None else t_len
-    t_shape = list(orig_shape)
-    t_shape[ax], t_shape[-1] = t_shape[-1], t_shape[ax]
-    rows = 1
-    for d in t_shape[:-1]:
-        rows *= int(d)
-    mat = np.frombuffer(transposed_mv, dtype=dt, count=rows * actual_t).reshape(rows, actual_t)
-    t_arr = mat[:, :t_len].reshape(t_shape)
-    restored = np.swapaxes(t_arr, ax, -1)
-    dst_arr = np.frombuffer(dst_mv[: restored.nbytes], dtype=dt).reshape(orig_shape)
-    np.copyto(dst_arr, restored)
 
 
 def _bytes_to_fp32(raw_mv: memoryview, dtype: str):
@@ -368,6 +304,7 @@ class StatelessPipelineCodec:
         threads: int = 4,
         isa: str = "auto",
         key_channel_major: bool = False,
+        wire_version: int = G64_EXTENDED_VERSION,
         description: str = "",
         supported_state_kinds: tuple[str, ...] = ("paged_kv", "contiguous_kv", "linear_state"),
     ) -> None:
@@ -382,7 +319,10 @@ class StatelessPipelineCodec:
         self.validate_crc = bool(validate_crc)
         self.threads = max(1, int(threads))
         self.isa = str(isa)
-        self.key_channel_major = bool(key_channel_major)
+        if wire_version not in (FORMAT_VERSION, G64_EXTENDED_VERSION):
+            raise ValueError("wire_version must be 1 or 2")
+        self.wire_version = wire_version
+        self.key_channel_major = bool(key_channel_major) and wire_version == G64_EXTENDED_VERSION
         self.description = description
         self.supported_state_kinds = supported_state_kinds
 
@@ -393,24 +333,29 @@ class StatelessPipelineCodec:
             return FRAME_HEADER_BYTES
         elems = spec.element_count if spec is not None else max(1, (raw_bytes + 1) // 2)
         if self.quantizer == "g64_o1_simd" and self.transform == "none" and self.packer == "bitpack":
+            simd = _simd()
+            if self.wire_version == G64_EXTENDED_VERSION and (spec is None or simd.refine_paged_k(spec)):
+                if spec is None:
+                    return FRAME_HEADER_BYTES + raw_bytes
+                if not self.key_channel_major or not simd.resolve_channel_major_geometry(spec)[0]:
+                    bound = int4_g64_payload_bytes(elems) + (elems + 7) // 8
+                    return FRAME_HEADER_BYTES + (raw_bytes if self.l_pd_min_tokens else min(raw_bytes, bound))
             if self.key_channel_major:
-                if (
-                    spec is not None
-                    and 2 <= len(spec.shape) <= 4
-                    and spec.component == "k"
-                    and spec.state_kind != "linear_state"
-                    and spec.shape[-1] > 1
-                    and spec.shape[_pick_token_axis(spec.shape)] > 1
-                ):
-                    _, _, _, padded_elems = _channel_padded_elems(spec.shape)
-                    payload_bound = int4_g64_payload_bytes(padded_elems)
-                elif spec is None or len(spec.shape) < 2:
-                    # Upper-bounds any 2D-4D per-channel Group64 padding (t_len >= 32 -> <= 5/8 * raw_bytes).
-                    payload_bound = max(int4_g64_payload_bytes(elems), (raw_bytes * 5 + 7) // 8)
+                if spec is not None and len(spec.shape) >= 2:
+                    use_strided, _, outer, seq_len, inner = simd.resolve_channel_major_geometry(spec)
+                    comp_bound = (
+                        simd.int4_g64_strided_payload_bytes(outer * inner, seq_len)
+                        if use_strided
+                        else int4_g64_payload_bytes(elems)
+                    )
+                    # Auto-passthrough guarantees payload never exceeds raw_bytes even for T <= 9
+                    payload_bound = min(raw_bytes, comp_bound)
                 else:
-                    payload_bound = int4_g64_payload_bytes(elems)
+                    # Shape-agnostic upper bound covering any 2D-4D channel-major tensor or short T <= 9 passthrough
+                    payload_bound = raw_bytes
             else:
-                payload_bound = int4_g64_payload_bytes(elems)
+                comp_bound = int4_g64_payload_bytes(elems)
+                payload_bound = min(raw_bytes, comp_bound)
             return FRAME_HEADER_BYTES + (
                 max(raw_bytes, payload_bound) if self.l_pd_min_tokens > 0 else payload_bound
             )
@@ -435,7 +380,7 @@ class StatelessPipelineCodec:
             return True
         if self.l_pd_min_tokens > 0 and spec.state_kind != "linear_state" and len(spec.shape) >= 2:
             # Determine sequence token dimension
-            tok_dim = spec.shape[0] if spec.layout == "NHD" else spec.shape[-2]
+            tok_dim = spec.shape[spec.token_axis]
             if tok_dim < self.l_pd_min_tokens:
                 return True
         return False
@@ -474,30 +419,33 @@ class StatelessPipelineCodec:
                 group_size=eff_spec.group_size,
             )
 
-        # Short-prefill (L_PD) or explicit passthrough fast path
-        if self._should_passthrough_short_request(eff_spec, raw_bytes):
-            total = FRAME_HEADER_BYTES + raw_bytes
-            if dst_mv.nbytes < total:
-                raise CapacityExceededError(f"Destination {dst_mv.nbytes} B < {total} B")
-            dst_mv[FRAME_HEADER_BYTES:total] = src_mv
-            flags = FLAG_RAW_PASSTHROUGH | (FLAG_CRC32_PRESENT if self.validate_crc else 0)
-            pcrc = crc32(src_mv) & 0xFFFFFFFF if self.validate_crc else 0
-            hdr = FrameHeader(
+        def _emit_raw_passthrough() -> int:
+            total_raw = FRAME_HEADER_BYTES + raw_bytes
+            if dst_mv.nbytes < total_raw:
+                raise CapacityExceededError(f"Destination {dst_mv.nbytes} B < {total_raw} B")
+            dst_mv[FRAME_HEADER_BYTES:total_raw] = src_mv
+            raw_flags = FLAG_RAW_PASSTHROUGH | (FLAG_CRC32_PRESENT if self.validate_crc else 0)
+            raw_crc = _fast_crc32(src_mv) if self.validate_crc else 0
+            raw_hdr = FrameHeader(
                 codec_id_tag=self.tag,
                 dtype=eff_spec.dtype,
-                flags=flags,
+                flags=raw_flags,
                 element_count=raw_bytes // element_nbytes(eff_spec.dtype) if raw_bytes else 0,
                 payload_bytes=raw_bytes,
                 group_size=self.group_size,
                 state_kind=eff_spec.state_kind,
                 component=eff_spec.component,
                 shape=eff_spec.shape,
-                payload_crc32=pcrc,
+                payload_crc32=raw_crc,
             )
-            dst_mv[:FRAME_HEADER_BYTES] = hdr.to_bytes()
-            return total
+            dst_mv[:FRAME_HEADER_BYTES] = raw_hdr.to_bytes()
+            return total_raw
 
-        # Fast C++17 SIMD G64-O1 zero-alloc path (transform="none", quantizer="g64_o1_simd", packer="bitpack")
+        # Short-prefill (L_PD) or explicit passthrough fast path
+        if self._should_passthrough_short_request(eff_spec, raw_bytes):
+            return _emit_raw_passthrough()
+
+        # Fast C++17 SIMD G64-O1 zero-alloc path (native 2D strided channel-major K & 1D flat V)
         if (
             self.transform == "none"
             and self.quantizer == "g64_o1_simd"
@@ -505,51 +453,66 @@ class StatelessPipelineCodec:
             and canonical_dtype(eff_spec.dtype) in ("bf16", "fp16", "fp32")
             and load_cpu_simd_lib(required=False) is not None
         ):
+            simd = _simd()
             elems = eff_spec.element_count
-            do_transpose = (
-                self.key_channel_major
-                and eff_spec.component == "k"
-                and eff_spec.state_kind != "linear_state"
-                and 2 <= len(eff_spec.shape) <= 4
-                and eff_spec.shape[-1] > 1
-                and eff_spec.shape[_pick_token_axis(eff_spec.shape)] > 1
+            use_strided = False
+            ax = 0
+            outer = 0
+            seq_len = 0
+            inner = 0
+            if self.key_channel_major:
+                use_strided, ax, outer, seq_len, inner = simd.resolve_channel_major_geometry(eff_spec)
+            if not use_strided and self.wire_version == G64_EXTENDED_VERSION and simd.refine_paged_k(eff_spec):
+                return simd.encode_int4_g64_frames_batch_into(
+                    [src_mv], [dst_mv], [eff_spec], codec_id_tag=self.tag,
+                    validate_crc=self.validate_crc, threads=self.threads, isa=self.isa,
+                )[0]
+            plen = (
+                simd.int4_g64_strided_payload_bytes(outer * inner, seq_len)
+                if use_strided
+                else int4_g64_payload_bytes(elems)
             )
-            if do_transpose:
-                ax = _pick_token_axis(eff_spec.shape)
-                t_bytes, enc_elems = _transpose_raw_words(
-                    src_mv,
-                    eff_spec.shape,
-                    eff_spec.itemsize,
-                    ax,
-                    dtype=eff_spec.dtype,
-                )
-                eff_src_mv = memoryview(t_bytes)
-            else:
-                enc_elems = elems
-                eff_src_mv = src_mv
-            plen = int4_g64_payload_bytes(enc_elems)
+            # T1 invariant: when short sequence/tail yields no compression gain, downgrade to raw-passthrough
+            if plen >= raw_bytes:
+                return _emit_raw_passthrough()
             total = FRAME_HEADER_BYTES + plen
             if dst_mv.nbytes < total:
                 raise CapacityExceededError(f"Destination {dst_mv.nbytes} B < {total} B")
             payload_mv = dst_mv[FRAME_HEADER_BYTES:total]
-            encode_int4_g64_into(
-                eff_src_mv,
-                payload_mv,
-                dtype=eff_spec.dtype,
-                element_count=enc_elems,
-                threads=self.threads,
-                isa=self.isa,
-            )
-            flags = (
-                FLAG_ASYM_OUTLIER
-                | (FLAG_AXIS_TRANSPOSED if do_transpose else 0)
-                | (FLAG_CRC32_PRESENT if self.validate_crc else 0)
-            )
-            pcrc = crc32(payload_mv) & 0xFFFFFFFF if self.validate_crc else 0
+            if use_strided:
+                simd.encode_int4_g64_strided_into(
+                    src_mv,
+                    payload_mv,
+                    dtype=eff_spec.dtype,
+                    outer_count=outer,
+                    seq_len=seq_len,
+                    inner_stride=inner,
+                    threads=self.threads,
+                    isa=self.isa,
+                )
+                axis_bits = ((ax + 1) & 0x3) << 6
+                flags = (
+                    FLAG_ASYM_OUTLIER
+                    | FLAG_AXIS_TRANSPOSED
+                    | axis_bits
+                    | (FLAG_CRC32_PRESENT if self.validate_crc else 0)
+                )
+            else:
+                encode_int4_g64_into(
+                    src_mv,
+                    payload_mv,
+                    dtype=eff_spec.dtype,
+                    element_count=elems,
+                    threads=self.threads,
+                    isa=self.isa,
+                )
+                flags = FLAG_ASYM_OUTLIER | (FLAG_CRC32_PRESENT if self.validate_crc else 0)
+            pcrc = _fast_crc32(payload_mv) if self.validate_crc else 0
             hdr = FrameHeader(
                 codec_id_tag=self.tag,
                 dtype=eff_spec.dtype,
                 flags=flags,
+                version=G64_EXTENDED_VERSION if use_strided else FORMAT_VERSION,
                 element_count=elems,
                 payload_bytes=plen,
                 group_size=64,
@@ -641,7 +604,7 @@ class StatelessPipelineCodec:
             and 2 <= x.ndim <= 4
         ):
             # Move token axis to last so group_size groups along tokens per channel!
-            ax = _pick_token_axis(tuple(int(d) for d in x.shape))
+            ax = _pick_token_axis_legacy(tuple(int(d) for d in x.shape))
             x = np.swapaxes(x, ax, -1).copy()
             flags |= FLAG_AXIS_TRANSPOSED
 
@@ -696,9 +659,23 @@ class StatelessPipelineCodec:
                     f"Element count mismatch: frame={hdr.element_count}, expected={spec.element_count}"
                 )
 
+        if hdr.version == G64_EXTENDED_VERSION:
+            if self.quantizer != "g64_o1_simd" or self.packer != "bitpack":
+                raise FormatMismatchError("Extended G64 frame requires the G64 codec")
+            dst_mv = writable_bytes_view(dst)
+            status, size = _simd().decode_int4_g64_frames_batch_into(
+                [mv], [dst_mv], primary_codec_tag=self.tag, specs=[spec],
+                validate_crc=self.validate_crc, threads=self.threads, isa=self.isa,
+            )[0]
+            if status == -3:
+                raise CapacityExceededError("Destination too small for extended G64 frame")
+            if status:
+                raise FormatMismatchError("Invalid extended G64 frame or payload CRC32 mismatch")
+            return size
+
         payload_mv = mv[hdr.payload_offset:end]
         if self.validate_crc and (hdr.flags & FLAG_CRC32_PRESENT):
-            actual_crc = crc32(payload_mv) & 0xFFFFFFFF
+            actual_crc = _fast_crc32(payload_mv)
             if actual_crc != hdr.payload_crc32:
                 raise FormatMismatchError("Frame payload CRC32 mismatch")
 
@@ -711,46 +688,61 @@ class StatelessPipelineCodec:
         if out_bytes == 0:
             return 0
 
-        # Raw passthrough (L_PD short request or passthrough preset)
+        # Raw passthrough (L_PD short request or incompressible short-tail auto-passthrough)
         if hdr.flags & FLAG_RAW_PASSTHROUGH:
             if payload_mv.nbytes != out_bytes:
                 raise FormatMismatchError("Raw passthrough byte length mismatch")
             dst_mv[:out_bytes] = payload_mv
             return out_bytes
 
-        # Fast C++17 SIMD G64-O1 zero-alloc decode (with self-describing FLAG_AXIS_TRANSPOSED un-swap)
+        # Fast C++17 SIMD G64-O1 zero-alloc decode (native 2D strided channel-major K & 1D flat V)
         if (
             (hdr.flags & FLAG_ASYM_OUTLIER)
             and self.packer == "bitpack"
             and load_cpu_simd_lib(required=False) is not None
         ):
             if (hdr.flags & FLAG_AXIS_TRANSPOSED) and len(hdr.shape) >= 2:
-                item_nbytes = element_nbytes(hdr.dtype)
-                ax, t_len, padded_t, padded_elems = _channel_padded_elems(hdr.shape)
-                if padded_elems != hdr.element_count and hdr.payload_bytes == int4_g64_payload_bytes(padded_elems):
-                    enc_elems = padded_elems
-                    enc_t = padded_t
-                else:
-                    enc_elems = hdr.element_count
-                    enc_t = t_len
-                scratch = bytearray(enc_elems * item_nbytes)
-                decode_int4_g64_into(
+                from math import prod
+
+                enc_ax = (hdr.flags >> 6) & 0x3
+                if enc_ax == 0:
+                    # Pre-hardening frames packed swapaxes(token, -1) as a flat
+                    # stream, with optional per-row padding. Keep this read-only.
+                    np = _np()
+                    ax = _pick_token_axis_legacy(hdr.shape)
+                    length = hdr.shape[ax]
+                    rows = hdr.element_count // length
+                    width = (length + 63) // 64 * 64 if length >= 32 else length
+                    if hdr.payload_bytes != int4_g64_payload_bytes(rows * width):
+                        width = length
+                    if hdr.payload_bytes != int4_g64_payload_bytes(rows * width):
+                        raise FormatMismatchError("Invalid legacy G64 payload length")
+                    word = np.dtype(f"u{element_nbytes(hdr.dtype)}")
+                    flat = np.empty((rows, width), dtype=word)
+                    decode_int4_g64_into(
+                        payload_mv, memoryview(flat).cast("B"), dtype=hdr.dtype,
+                        element_count=flat.size, threads=self.threads, isa=self.isa,
+                    )
+                    out = np.frombuffer(dst_mv, dtype=word, count=hdr.element_count).reshape(hdr.shape)
+                    swapped = np.swapaxes(out, ax, -1)
+                    swapped[...] = flat[:, :length].reshape(swapped.shape)
+                    return out_bytes
+                ax = enc_ax - 1
+                if ax >= len(hdr.shape) - 1:
+                    raise FormatMismatchError("Invalid strided token axis")
+                outer = int(prod(hdr.shape[:ax])) if ax > 0 else 1
+                seq_len = int(hdr.shape[ax])
+                inner = int(prod(hdr.shape[ax + 1 :]))
+                return _simd().decode_int4_g64_strided_into(
                     payload_mv,
-                    memoryview(scratch),
+                    dst_mv,
                     dtype=hdr.dtype,
-                    element_count=enc_elems,
+                    outer_count=outer,
+                    seq_len=seq_len,
+                    inner_stride=inner,
                     threads=self.threads,
                     isa=self.isa,
                 )
-                _untranspose_raw_words_into(
-                    memoryview(scratch),
-                    dst_mv,
-                    hdr.shape,
-                    item_nbytes,
-                    ax,
-                    enc_t=enc_t,
-                )
-                return out_bytes
             return decode_int4_g64_into(
                 payload_mv,
                 dst_mv,
@@ -827,7 +819,7 @@ class StatelessPipelineCodec:
             raise UnsupportedCapabilityError(f"Unknown quantizer stage: {self.quantizer!r}")
 
         if hdr.flags & FLAG_AXIS_TRANSPOSED:
-            ax = _pick_token_axis(shape)
+            ax = _pick_token_axis_legacy(shape)
             t_shape = list(shape)
             t_shape[ax], t_shape[-1] = t_shape[-1], t_shape[ax]
             x = np.swapaxes(x.reshape(t_shape), ax, -1).copy()

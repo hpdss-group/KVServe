@@ -179,6 +179,13 @@ class StateSpec:
         return self.strides == contiguous_strides(self.shape)
 
     @property
+    def token_axis(self) -> int:
+        """Token dimension for [T,D], [...,T,H,D] or [...,H,T,D]."""
+        if len(self.shape) < 3:
+            return 0
+        return len(self.shape) - (2 if self.layout == "HND" else 3)
+
+    @property
     def quant_axis(self) -> str:
         """Axis-aware default grouping: Key -> channel (token-axis group), Value -> token (channel-axis group)."""
         if self.state_kind == "linear_state":
@@ -319,6 +326,13 @@ def writable_bytes_view(
         raise
 
 
+def infer_kv_layout(shape: tuple[int, ...]) -> str:
+    """Preserve the short-head heuristic only for inputs without a declared layout."""
+    if len(shape) in (3, 4) and shape[-3] <= 8 and shape[-2] > shape[-3]:
+        return "HND"
+    return "NHD"
+
+
 def coerce_host_view(
     value: Any,
     *,
@@ -348,6 +362,7 @@ def coerce_host_view(
                     dtype=canonical_dtype(ext_ts.dtype),
                     shape=t_shape,
                     component=component,
+                    layout=getattr(ext_ts, "layout", None) or infer_kv_layout(t_shape),
                     group_size=int(getattr(ext_ts, "group_size", None) or 64),
                 )
         # Preserve original tensor/array dtype & shape when Mooncake HostBufferView wrapped an owner tensor without TensorViewSpec
@@ -362,6 +377,7 @@ def coerce_host_view(
                         dtype=o_dt,
                         shape=o_shape,
                         component=component,
+                        layout=infer_kv_layout(o_shape),
                     )
                 except ValueError:
                     pass
@@ -413,6 +429,7 @@ def coerce_host_view(
                 dtype=dtype_str,
                 shape=shape,
                 component=component,
+                layout=infer_kv_layout(shape),
             )
         if hasattr(value, "is_contiguous") and callable(value.is_contiguous):
             if not value.is_contiguous():
