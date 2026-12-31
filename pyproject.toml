@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=61", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -11,6 +11,9 @@ requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
 dependencies = [
     "numpy>=1.24",
+    "msgpack",
+    "pyzmq",
+    "tomli>=2; python_version < '3.11'",
 ]
 
 [project.scripts]
@@ -34,7 +37,7 @@ kvserve = "kvserve.adapters.sglang_hicache:SGLangHiCacheAdapter"
 
 [project.optional-dependencies]
 plot = ["matplotlib>=3.7"]
-legacy = ["msgpack", "pyzmq"]
+legacy = []  # Retain the extra for existing installation commands.
 runtime = ["torch>=2.6", "numpy", "ninja>=1.11"]
 runtime-cu12 = ["nvidia-nvcomp-cu12==5.3.0.16"]
 runtime-cu13 = ["nvidia-nvcomp-cu13==5.3.0.16"]
@@ -47,8 +50,10 @@ operators = ["torch>=2.6", "triton>=3.2", "pandas"]
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["kvserve*", "kvserve_v1*"]
+namespaces = true
 
 [tool.setuptools.package-data]
-"kvserve.backends" = ["csrc/*.h", "csrc/*.cpp", "dcu_hiplc_csrc/*.hip", "dcu_hiplc_csrc/*.json"]
+"kvserve.backends" = ["csrc/*.h", "csrc/*.cpp", "dcu_hiplc_csrc/*.hip", "dcu_hiplc_csrc/*.json", "_cpu_simd_ext*"]
+"kvserve.presets" = ["*.json"]
 "kvserve_v1.compression.config.duo_config" = ["*.csv"]
 "kvserve_v1.compression.runtime" = ["csrc/*.cpp", "csrc/*.cu", "csrc/*.h", "csrc/fused/*.cpp", "csrc/fused/*.cu", "csrc/fused/*.h", "csrc/fused/*.hpp"]

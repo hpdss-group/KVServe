@@ -1,0 +1,8 @@
+include README.md
+include pyproject.toml
+include setup.py
+recursive-include kvserve/backends/csrc *.h *.cpp
+recursive-include kvserve/backends/dcu_hiplc_csrc *.hip *.json
+recursive-include kvserve/presets *.json
+recursive-include kvserve_v1/compression/config/duo_config *.csv
+recursive-include kvserve_v1/compression/runtime/csrc *.cpp *.cu *.h *.hpp

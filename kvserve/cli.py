@@ -1,4 +1,4 @@
-"""Unified KVServe CLI (`kvserve list-codecs | verify-codec | bench | doctor`)."""
+"""Unified KVServe CLI (`kvserve list-codecs | verify-codec | bench | doctor | init-plugin`)."""
 
 from __future__ import annotations
 
@@ -6,13 +6,38 @@ import argparse
 from dataclasses import asdict
 import importlib
 import json
+from pathlib import Path
 import sys
 from typing import Sequence
 
-from .core.registry import list_codecs
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
+from .core.registry import discover_plugins, list_codecs
+
+
+def _load_plugin_dir(plugin_dir: str | Path) -> list[str]:
+    """Load `kvserve.codecs` entry points directly from a plugin source directory."""
+    root = Path(plugin_dir).resolve()
+    pyproject = root / "pyproject.toml"
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    loaded_names: list[str] = []
+    if pyproject.is_file():
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        eps = data.get("project", {}).get("entry-points", {}).get("kvserve.codecs", {})
+        for ep_name, ep_target in eps.items():
+            mod_name, _, _ = str(ep_target).partition(":")
+            if mod_name:
+                importlib.import_module(mod_name)
+                loaded_names.append(str(ep_name))
+    return loaded_names
 
 
 def _cmd_list_codecs(args: argparse.Namespace) -> int:
+    discover_plugins(force=True)
     presets = list_codecs(category=args.category)
     if args.json:
         out = {
@@ -36,11 +61,25 @@ def _cmd_list_codecs(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_codec(args: argparse.Namespace) -> int:
+    discover_plugins(force=True)
     if args.module:
         importlib.import_module(args.module)
+    discovered_from_dir: list[str] = []
+    if args.plugin_dir:
+        discovered_from_dir = _load_plugin_dir(args.plugin_dir)
+    elif Path("pyproject.toml").is_file():
+        # If invoked directly inside a scaffolded plugin directory, auto-load local entry point
+        try:
+            discovered_from_dir = _load_plugin_dir(".")
+        except Exception:
+            discovered_from_dir = []
+
     from .bench.verifier import verify_codec
 
-    targets = [args.preset] if args.preset != "all" else list(list_codecs().keys())
+    chosen = args.preset_pos or args.preset
+    if chosen is None:
+        chosen = discovered_from_dir[0] if len(discovered_from_dir) == 1 else "all"
+    targets = [chosen] if chosen != "all" else list(list_codecs().keys())
     all_ok = True
     reports = []
     for t in targets:
@@ -52,7 +91,10 @@ def _cmd_verify_codec(args: argparse.Namespace) -> int:
             status = "PASS" if rep.passed else "FAIL"
             cr = rep.metrics.get("compression_ratio", 0.0)
             cos = rep.metrics.get("cosine_similarity", 0.0)
-            print(f"[{status}] {rep.codec_name:<24} CR={cr:>5.2f}x  CosSim={cos:.6f}  Checks={sum(rep.checks.values())}/{len(rep.checks)}")
+            print(
+                f"[{status}] {rep.codec_name:<24} CR={cr:>5.2f}x  CosSim={cos:.6f}  "
+                f"Checks={sum(rep.checks.values())}/{len(rep.checks)}"
+            )
             for err in rep.errors:
                 print(f"       -> {err}", file=sys.stderr)
     if args.json:
@@ -61,6 +103,7 @@ def _cmd_verify_codec(args: argparse.Namespace) -> int:
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
+    discover_plugins(force=True)
     if args.module:
         importlib.import_module(args.module)
     from .bench.pareto import render_pareto_figures, run_pareto_benchmark
@@ -112,6 +155,30 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_init_plugin(args: argparse.Namespace) -> int:
+    from .bench.scaffolder import _normalize_names, scaffold_plugin
+
+    codec_id, dist_name, module_slug = _normalize_names(args.name)
+    plugin_root = scaffold_plugin(args.name, out_dir=args.out_dir, overwrite=args.overwrite)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "codec_id": codec_id,
+                    "distribution": dist_name,
+                    "module": module_slug,
+                    "path": str(plugin_root),
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"Scaffolded KVServe plugin '{codec_id}' at {plugin_root}")
+        print(f"  Verify directly : kvserve verify-codec {codec_id} --plugin-dir {plugin_root}")
+        print(f"  Install package : pip install --no-build-isolation --no-deps -e {plugin_root}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kvserve",
@@ -124,14 +191,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--json", action="store_true", help="Emit JSON output")
     p_list.set_defaults(func=_cmd_list_codecs)
 
-    p_ver = sub.add_parser("verify-codec", help="Run 6-invariant physical contract checks on a codec")
-    p_ver.add_argument("--preset", default="all", help="Codec name or 'all'")
+    p_ver = sub.add_parser("verify-codec", help="Run physical contract checks on a built-in or plugin codec")
+    p_ver.add_argument("preset_pos", nargs="?", default=None, help="Optional positional codec name or 'all'")
+    p_ver.add_argument("--preset", default=None, help="Codec name or 'all'")
     p_ver.add_argument("--module", default=None, help="Optional Python module registering custom @register_codec")
+    p_ver.add_argument("--plugin-dir", default=None, help="Optional plugin directory containing pyproject.toml")
     p_ver.add_argument("--min-cosine", type=float, default=0.97, help="Minimum cosine similarity threshold")
     p_ver.add_argument("--json", action="store_true", help="Emit JSON output")
     p_ver.set_defaults(func=_cmd_verify_codec)
 
-    p_bench = sub.add_parser("bench", help="Run <60s 3D Pareto benchmark and render publication plots")
+    p_bench = sub.add_parser(
+        "bench",
+        aliases=["bench-pareto"],
+        help="Run <60s 3D Pareto benchmark and render publication plots",
+    )
     p_bench.add_argument("--arch", choices=["gqa", "mha", "mla", "linear_state"], default="gqa")
     p_bench.add_argument("--tokens", type=int, default=512)
     p_bench.add_argument("--presets", default=None, help="Comma-separated codec names")
@@ -143,10 +216,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--json", action="store_true")
     p_bench.set_defaults(func=_cmd_bench)
 
-    p_doc = sub.add_parser("doctor", help="Run 15s local hardware & bandwidth break-even diagnostic")
-    p_doc.add_argument("--threads", type=int, default=4)
+    p_doc = sub.add_parser("doctor", help="Run <15s zero-arg local hardware & bandwidth break-even diagnostic")
+    p_doc.add_argument("--threads", type=int, default=None, help="Worker thread count (defaults to min(8, cores))")
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=_cmd_doctor)
+
+    p_init = sub.add_parser("init-plugin", help="Scaffold a standalone ~80-line third-party KVServe codec plugin")
+    p_init.add_argument("name", help="Plugin codec identifier (e.g. my-int3-g32)")
+    p_init.add_argument("--out-dir", default=".", help="Parent directory for generated plugin package")
+    p_init.add_argument("--overwrite", action="store_true", help="Overwrite target directory if it exists")
+    p_init.add_argument("--json", action="store_true")
+    p_init.set_defaults(func=_cmd_init_plugin)
 
     return parser
 
