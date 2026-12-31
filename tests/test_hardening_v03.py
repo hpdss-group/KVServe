@@ -514,3 +514,21 @@ def test_runtime_v1_entry_points() -> None:
         assert cls.decode is cls.decompress
     for cls in (CompressionRuntime, FusedCompressionRuntime):
         assert cls.encode_into is cls.compress_into
+
+
+def test_t2_paged_wire_negotiation_rejects_incompatible_sender() -> None:
+    pools = {"layer.0": tuple(np.zeros((4, 16, 4, 128), dtype=np.uint16) for _ in range(2))}
+    preset = "kvserve-cpu-int4-g64"
+    with PagedKVCodecProvider(preset=preset, wire_version=1) as old, PagedKVCodecProvider(preset=preset) as new:
+        old.bind_kv_caches(pools)
+        new.bind_kv_caches(pools)
+        assert old.wire_profile != new.wire_profile
+        assert old.wire_profile in new.alternatives
+        receiver = MooncakePDAdapter(new, execution="decode").build_registration()
+        sender = MooncakePDAdapter(old, execution="encode")
+        assert sender.negotiate_peer(receiver).selected_profile == old.wire_profile
+        # Model a frozen receiver advertising only v1 and passthrough.
+        frozen = MooncakePDAdapter(old, execution="decode").build_registration()
+        frozen["alternatives"] = [a for a in frozen["alternatives"] if a["profile"] != new.wire_profile]
+        with pytest.raises(FormatMismatchError):
+            MooncakePDAdapter(new, execution="encode").negotiate_peer(frozen)

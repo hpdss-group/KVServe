@@ -36,6 +36,7 @@ class SGLangHiCacheAdapter:
         threads: int = 4,
         isa: str = "auto",
         key_channel_major: bool = True,
+        wire_version: int = 2,
         alternatives: Sequence[str] = ("passthrough", "fp8-e4m3-pack"),
     ) -> None:
         self._store = backing_store if backing_store is not None else {}
@@ -44,6 +45,7 @@ class SGLangHiCacheAdapter:
             threads=threads,
             isa=isa,
             key_channel_major=key_channel_major,
+            wire_version=wire_version,
             alternatives=alternatives,
         )
         self.state_provider = HostCodecProvider(

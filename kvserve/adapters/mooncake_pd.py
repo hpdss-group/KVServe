@@ -101,7 +101,9 @@ class MooncakePDAdapter:
     ) -> PDNegotiatedPeer:
         if not isinstance(peer_registration, dict):
             raise FormatMismatchError("Peer registration must be a dict")
-        supported = (self.provider.wire_profile, *self.provider.alternatives)
+        supported = (self.provider.wire_profile,)
+        if local_role != "encode":
+            supported += self.provider.alternatives
         candidates = (peer_registration, *peer_registration.get("alternatives", ()))
         selected = next(
             (

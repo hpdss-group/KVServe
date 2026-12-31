@@ -74,7 +74,10 @@ Packed in little-endian format (`struct.Struct("<8sHBBIQQIIHBB4II")`, `64` bytes
 The CPU G64 writer uses the oldest frame version that can represent each payload.
 Upgrade all readers before enabling new layouts. While v1 readers still consume
 a shared cache or transfer stream, pass `wire_version=1` to `HostCodecProvider`
-or `PagedKVCodecProvider`. This forces flat G64 on K, including when
+or `PagedKVCodecProvider`. The vLLM, SGLang disaggregation and HiCache
+adapters also accept this option. BF16 paged G64 receivers advertise both
+profiles. Senders require the configured profile at P/D negotiation.
+Setting `wire_version=1` forces flat G64 on K, including when
 `key_channel_major=True`. Both providers can still read v2. Pre-encoded v2
 frames cannot be forwarded by a v1-only host writer. Drain or isolate existing
 v2 cache entries before rolling readers back.

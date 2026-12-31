@@ -94,6 +94,7 @@ class SGLangDisaggAdapter:
             slot_count=int(cfg.get("slot_count", 4)),
             chunk_tokens=chunk_tokens,
             l_pd_min_tokens=int(cfg.get("l_pd_min_tokens", 32)),
+            wire_version=int(cfg.get("wire_version", 2)),
         )
 
     def bind_pools(

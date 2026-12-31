@@ -258,6 +258,7 @@ class PagedKVCodecProvider:
         self._bank_locks = [threading.Lock() for _ in range(banks)]
         self._wire_profile: str | None = None
         self._alt_profile: str | None = None
+        self._other_g64_profile: str | None = None
         self._pinned_pool: PinnedRingBufferPool | None = None
         self._threads = max(1, int(threads))
 
@@ -277,7 +278,9 @@ class PagedKVCodecProvider:
         if self.runtime is not None:
             alt = getattr(self.runtime, "standard_wire_profile", None)
             return (alt,) if isinstance(alt, str) and alt else ()
-        return (self._alt_profile,) if self._alt_profile else ()
+        if self._execution == "encode" and self._other_g64_profile:
+            return ()  # A portable encoder always emits its configured profile.
+        return tuple(p for p in (self._other_g64_profile, self._alt_profile) if p)
 
     def resource_requirements(
         self, cache_spec: Any, profile: dict[str, Any] | Any = None, limits: Any = None
@@ -563,6 +566,13 @@ class PagedKVCodecProvider:
             f"H{self._num_heads}:D{self._head_dim}:{self._dtype}:G{self.group_size}"
         )
         self._wire_profile = hashlib.sha256(sig.encode("utf-8")).hexdigest()
+        self._other_g64_profile = None
+        if self._dtype == "bf16" and self._codec.codec_id == "kvserve-cpu-int4-g64":
+            extended = hashlib.sha256((sig + ":paged-k-residual-v2").encode("utf-8")).hexdigest()
+            if self._codec.wire_version == 2:
+                self._other_g64_profile, self._wire_profile = self._wire_profile, extended
+            else:
+                self._other_g64_profile = extended
         alt_sig = (
             f"kvserve-paged:passthrough:L{num_layers}:P{self._page_size}:"
             f"H{self._num_heads}:D{self._head_dim}:{self._dtype}:G{self.group_size}"

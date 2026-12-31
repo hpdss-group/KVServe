@@ -333,32 +333,18 @@ class StatelessPipelineCodec:
             return FRAME_HEADER_BYTES
         elems = spec.element_count if spec is not None else max(1, (raw_bytes + 1) // 2)
         if self.quantizer == "g64_o1_simd" and self.transform == "none" and self.packer == "bitpack":
+            if spec is None or self.l_pd_min_tokens > 0:
+                return FRAME_HEADER_BYTES + raw_bytes
             simd = _simd()
-            if self.wire_version == G64_EXTENDED_VERSION and (spec is None or simd.refine_paged_k(spec)):
-                if spec is None:
-                    return FRAME_HEADER_BYTES + raw_bytes
-                if not self.key_channel_major or not simd.resolve_channel_major_geometry(spec)[0]:
-                    bound = int4_g64_payload_bytes(elems) + (elems + 7) // 8
-                    return FRAME_HEADER_BYTES + (raw_bytes if self.l_pd_min_tokens else min(raw_bytes, bound))
             if self.key_channel_major:
-                if spec is not None and len(spec.shape) >= 2:
-                    use_strided, _, outer, seq_len, inner = simd.resolve_channel_major_geometry(spec)
-                    comp_bound = (
-                        simd.int4_g64_strided_payload_bytes(outer * inner, seq_len)
-                        if use_strided
-                        else int4_g64_payload_bytes(elems)
-                    )
-                    # Auto-passthrough guarantees payload never exceeds raw_bytes even for T <= 9
-                    payload_bound = min(raw_bytes, comp_bound)
-                else:
-                    # Shape-agnostic upper bound covering any 2D-4D channel-major tensor or short T <= 9 passthrough
-                    payload_bound = raw_bytes
-            else:
-                comp_bound = int4_g64_payload_bytes(elems)
-                payload_bound = min(raw_bytes, comp_bound)
-            return FRAME_HEADER_BYTES + (
-                max(raw_bytes, payload_bound) if self.l_pd_min_tokens > 0 else payload_bound
-            )
+                use_strided, _, outer, seq_len, inner = simd.resolve_channel_major_geometry(spec)
+                if use_strided:
+                    bound = simd.int4_g64_strided_payload_bytes(outer * inner, seq_len)
+                    return FRAME_HEADER_BYTES + min(raw_bytes, bound)
+            bound = int4_g64_payload_bytes(elems)
+            if self.wire_version == G64_EXTENDED_VERSION and simd.refine_paged_k(spec):
+                bound += (elems + 7) // 8
+            return FRAME_HEADER_BYTES + min(raw_bytes, bound)
         if self.quantizer in ("asym_int4", "mixhq_int4"):
             groups = (elems + self.group_size - 1) // self.group_size
             payload_bound = (elems + 1) // 2 + groups * 16 + 64
