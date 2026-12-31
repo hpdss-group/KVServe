@@ -335,6 +335,11 @@ class FusedCompressionRuntime(CompressionRuntime):
         finally:
             lock.release()
 
+    # Public v1 method names on the same implementation and buffers.
+    encode = compress
+    encode_into = compress_into
+    decode = decompress
+
     def shutdown(self):
         if self._state == 'closed':
             return

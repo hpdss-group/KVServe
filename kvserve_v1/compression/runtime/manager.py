@@ -488,6 +488,11 @@ class CompressionRuntime:
             valid_tokens_by_group=valid_tokens_by_group,
         )
 
+    # Public v1 method names on the same implementation and buffers.
+    encode = compress
+    encode_into = compress_into
+    decode = decompress
+
     def shutdown(self) -> None:
         for stream in self.streams:
             stream.synchronize()

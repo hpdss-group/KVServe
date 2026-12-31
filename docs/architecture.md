@@ -55,7 +55,7 @@ Packed in little-endian format (`struct.Struct("<8sHBBIQQIIHBB4II")`, `64` bytes
 | Byte Offset | Width | Type | Field Name | Description & Validation Rule |
 | :--- | :--- | :--- | :--- | :--- |
 | `0..8` | 8 B | `char[8]` | `magic` | Exact ASCII bytes `b"MCKVHDR1"`. Any mismatch raises `FormatMismatchError`. |
-| `8..10` | 2 B | `uint16` | `version` | Wire format version (`1`). Unsupported versions raise `FormatMismatchError`. |
+| `8..10` | 2 B | `uint16` | `version` | Wire format version (`1` or `2`). Unsupported versions raise `FormatMismatchError`. |
 | `10..11` | 1 B | `uint8` | `dtype_code` | `1=bf16`, `2=fp32`, `3=fp16`, `4=fp8_e4m3`, `5=uint8`, `6=int8`. |
 | `11..12` | 1 B | `uint8` | `flags` | Bitmask: `0x01=CRC32_PRESENT`, `0x02=RAW_PASSTHROUGH`, `0x04=HAS_RAW_TAIL`, `0x08=ASYM_OUTLIER`, `0x10=LOWRANK_FACTOR`, `0x20=AXIS_TRANSPOSED`. |
 | `12..16` | 4 B | `uint32` | `codec_id_tag` | `crc32(codec_id.lower().encode("utf-8"))` routing tag for multi-codec dispatch. |
@@ -68,6 +68,31 @@ Packed in little-endian format (`struct.Struct("<8sHBBIQQIIHBB4II")`, `64` bytes
 | `43..44` | 1 B | `uint8` | `component_code` | `0=k`, `1=v`, `2=kv`, `3=state`. |
 | `44..60` | 16 B | `uint32[4]` | `dim0..dim3` | Up to 4D logical tensor shape (higher ranks flatten trailing axes into `dim3`). |
 | `60..64` | 4 B | `uint32` | `header_crc32` | IEEE CRC32 computed over header bytes `0..60`. Checked before reading payload fields. |
+
+#### Rolling upgrades
+
+The CPU G64 writer uses the oldest frame version that can represent each payload.
+Upgrade all readers before enabling new layouts. While v1 readers still consume
+a shared cache or transfer stream, pass `wire_version=1` to `HostCodecProvider`
+or `PagedKVCodecProvider`. This forces flat G64 on K, including when
+`key_channel_major=True`. Both providers can still read v2. Pre-encoded v2
+frames cannot be forwarded by a v1-only host writer. Drain or isolate existing
+v2 cache entries before rolling readers back.
+
+| Payload | Version | Interpretation |
+| --- | --- | --- |
+| Raw, flat G64, V | 1 | Unchanged |
+| Legacy transposed K | 1 | Read the original swapped axes and optional padded rows |
+| Compact strided K | 2 | Bit 5 set, bits 6–7 encode the token axis plus one |
+| Flat paged BF16 K with residuals | 2 | Bit 5 clear, bit 6 set, bit 7 clear |
+
+The last layout appends one bit per element to the original G64-O1 stream.
+Each group uses the outlier's bit to enable correction when it reduces squared
+error before BF16 rounding. Other bits select a quarter-step up or down.
+The outlier and the two endpoint codes stay unchanged. This costs 53 bytes per
+full group instead of 45, plus one 64-byte header per frame. CRC covers both
+the base payload and the residuals when enabled. A v1 reader rejects version 2
+before writing output. The frame version is independent of the runtime API.
 
 ### 3.2 `MCSG` 64-Byte Paged Inline Manifest (`PagedStoreManifest`)
 
@@ -94,7 +119,7 @@ Bit-exact compatible with Mooncake `StoreManifest` (`struct.Struct("<4sBBBBI4II3
 
 ### 4.2 Zero-`libgomp` C++17 SIMD Pool & 2-Wave Store Prefetch (Host CPU)
 - **Eliminating OpenMP Spin-Wait Storms**: Standard OpenMP (`libgomp` / `libomp`) leaves worker threads spin-waiting for milliseconds after each `#pragma omp parallel for`, starving vLLM/SGLang async ZMQ/Tokio schedulers on multi-rank nodes. `kvserve/backends/csrc/cpu_simd_codec.cpp` compiles with `-pthread` only (**0 `libgomp` linkage**), parking worker threads immediately on a `std::condition_variable` and resetting pool state across `fork()` via `pthread_atfork`.
-- **Cross-ISA Bit-Exact Arithmetic**: The `G64-O1` kernel (Group64 asymmetric INT4 + 1 exact FP16/BF16/FP32 outlier per 64 elements, $32 + 13 = 45$ bytes per 64 elements $\implies 2.84\times$ raw FP16 or $3.55\times$ on capacity-aligned BF16 pages) uses identical IEEE FP32 round-to-nearest-even and deterministic tie-breaking across `AVX-512`, `AVX2`, `ARM NEON`, and `Scalar` paths.
+- **Cross-ISA arithmetic** uses the same rounding and tie-breaking rules for the SIMD and scalar G64-O1 paths. A base group occupies 45 bytes for 64 elements, or 2.84× compression for BF16 before framing.
 - **Double-Buffered Store Wave Prefetch**: `MooncakeStoreAdapter.get_batch()` overlaps background Store network/NVMe I/O for wave $w+1$ (`16` keys) with multi-threaded SIMD `decode_into_batch` on wave $w$.
 
 ## 5. Unified Stateless Pipeline for KV Cache & Standalone Linear Recurrent State

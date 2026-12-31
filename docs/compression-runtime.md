@@ -95,7 +95,9 @@ preserving the fixed-profile BF16 operation order and buffer layout. Each
 layer section still uses one quantization kernel and needs no extra global
 workspace.
 
-## API version 1
+<a id="api-version-1"></a>
+
+## Runtime API version 2
 
 ```python
 from kvserve_v1.compression.runtime import (
@@ -132,6 +134,9 @@ event.synchronize()  # before making destination cache visible or returning cred
 ```
 
 API v2 names the operations `compress`, `compress_into` and `decompress`.
+The corresponding v1 methods `encode`, `encode_into` and `decode` remain available
+on runtimes that provided them. For CPU G64 frame compatibility during a rolling
+upgrade, see the [wire format guide](architecture.md#rolling-upgrades).
 The runtime API version and the persisted Store descriptor version are independent.
 This is a fixed-profile API. Layout and head selection are planned once;
 head orders/signs are initialized once when caches bind. Buffers are bounded,

@@ -449,6 +449,10 @@ class OperatorRuntime:
             slot.completion_event.record(stream)
             return slot.completion_event
 
+    # Public v1 method names on the same implementation and buffers.
+    encode = compress
+    decode = decompress
+
     def shutdown(self):
         for stream in self.streams:
             stream.synchronize()
