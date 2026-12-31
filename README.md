@@ -1,18 +1,53 @@
 # KVServe
 
-[![vLLM](https://img.shields.io/badge/vLLM-integration%20PR-4b5563)](https://github.com/vllm-project/vllm/issues/69439)
-[![SGLang](https://img.shields.io/badge/SGLang-integration%20PR-4b5563)](https://github.com/sgl-project/sglang/pull/48590)
-![KV compression](https://img.shields.io/badge/KV%20compression-9x-2563eb)
-![PD communication](https://img.shields.io/badge/PD%20comm-8x%20faster-16a34a)
-![Latency](https://img.shields.io/badge/E2E%20latency-7.5x%20lower-9333ea)
-![Accuracy](https://img.shields.io/badge/accuracy-preserved-15803d)
-![License](https://img.shields.io/badge/license-Apache--2.0-64748b)
+[![SIGCOMM 2026](https://img.shields.io/badge/ACM_SIGCOMM-2026-173b65)](https://arxiv.org/abs/2605.13734)
+[![Talk](https://img.shields.io/badge/SIGCOMM-talk-b42318)](https://www.youtube.com/watch?v=7qpuJ-W4D6w)
+[![Runtime](https://img.shields.io/badge/runtime-v0.2.1-18794e)](docs/compression-runtime.md)
+[![License](https://img.shields.io/badge/license-Apache--2.0-64748b)](LICENSE)
 
-**Service-aware KV-cache compression for efficient transfer and storage in LLM serving.**
+**KVServe compresses KV caches for transfer between prefill and decode workers and for reuse across memory and storage tiers.**
 
-KVServe is a **modular KV-cache compression library and runtime** for LLM serving. It reduces the cost of moving and storing KV caches across prefill/decode (P/D) workers and memory/storage tiers, combining configurable transforms, quantization, and lossless codecs with optimized GPU kernels and service-aware profile selection. Its compression runtime is independent of the transport backend, allowing serving frameworks to retain their native scheduling, cache management, and data movement.
+[Installation](#installation) · [Runtime API](docs/compression-runtime.md) · [Serving results](#serving-results) · [Architecture](#architecture-preview) · [Codec benchmarks](#codec-benchmarks) · [Citation](#citation)
 
-KVServe provides an out-of-tree vLLM V1 connector, and upstream integration efforts are underway in both **vLLM** and **SGLang**, starting with Mooncake P/D transfer and storage-tier integration in vLLM.
+Serving engines keep control of scheduling, cache ownership and transport. KVServe combines transforms, quantization and lossless coding so operators can trade compression cost against bandwidth, available memory and output quality.
+
+## Serving results
+
+The [KVServe-DAS benchmarks](https://github.com/HYGON-AI/KVServe-das/blob/main/docs/BENCHMARKS.md) compare uncompressed and compressed serving on Hygon hardware with SGLang, Mooncake and Qwen3.8. Each run measured four waves. Prefill and decode used eight accelerators each. The two storage tests used eight on one node.
+
+| Workload | Context / concurrency | Output tokens/s, raw → compressed | Throughput | P95 time to first token |
+| --- | ---: | ---: | ---: | ---: |
+| HBM + CPU cache, natural LRU eviction | 128K / 16 | 2.00 → 28.84 | **14.43×** | ↓ 94.1% |
+| NVMe restore | 64K / 8 | 5.41 → 27.89 | **5.16×** | ↓ 82.1% |
+| Prefill → decode, KVServe first | 32K / 40 | 18.28 → 44.95 | **2.46×** | ↓ 69.6% |
+| Prefill → decode, raw first | 32K / 40 | 11.32 → 35.91 | **3.17×** | ↓ 90.5% |
+
+The largest gain came from expanding effective cache capacity. The transfer test includes both run orders because one uncompressed wave in the raw-first run was slower. [Transfer data](https://github.com/HYGON-AI/KVServe-das/blob/main/docs/results/TP8_PD_20261201.json) · [Storage data](https://github.com/HYGON-AI/KVServe-das/blob/main/docs/results/TP8_STORE_20261201.json)
+
+On **NVIDIA H200 NVL**, the fused C++ backend encoded at **84.11 GB/s** and decoded at **88.92 GB/s** in a [standalone runtime benchmark](docs/benchmarks/h200-runtime-dispatch-20261105/README.md) with 28 layers and 1,024 synthetic BF16 tokens. These rates measure codec work alone.
+
+## Architecture preview
+
+The **v0.3 design** separates paged GPU transfers from host storage and brings KV caches and recurrent linear-attention states into a common compression pipeline. This branch ships **kvserve_v1 0.2.1**. The [installation instructions](#installation) and [runtime guide](docs/compression-runtime.md) apply to that package.
+
+![KVServe design showing framework adapters, paged and host memory paths, codec stages and hardware backends](assets/architecture_4layer.svg)
+
+## Codec benchmarks
+
+The preview compares compression ratio, throughput and output similarity on two isolated workloads. Use the recorded measurements to compare codecs within each workload. Link speedups and break-even bandwidths in the data are estimates.
+
+**Grouped-query attention · 512 tokens** · [Benchmark data](assets/kvserve_pareto_gqa.receipt.json)
+
+![Codec trade-offs for a 512-token grouped-query attention cache](assets/kvserve_pareto_gqa.png)
+
+<details>
+<summary><strong>Linear attention · 16 × 128 × 128 recurrent state</strong></summary>
+
+[Benchmark data](assets/kvserve_pareto_linear.receipt.json)
+
+![Codec trade-offs for recurrent linear-attention states](assets/kvserve_pareto_linear.png)
+
+</details>
 
 ## 🔥 News
 
@@ -23,21 +58,6 @@ KVServe provides an out-of-tree vLLM V1 connector, and upstream integration effo
 - **[2026-05-13]** KVServe is now on arXiv! Read the paper here: [arXiv:2605.13734](https://arxiv.org/abs/2605.13734). 🚀
 - **[2026-05-12]** KVServe v1 code has been released, with plug-and-play integration with vLLM. ⚡
 - **[2026-05-11]** KVServe has been accepted by **ACM SIGCOMM 2026**! 🎉
-
-KVServe is built around a modular KV compression abstraction:
-
-```text
-Raw KV Cache  →  Transform  →  Quantizer  →  Codec  →  Compressed KV
-```
-
-This makes KV compression **configurable, extensible, and service-aware**: KVServe can choose different compression profiles based on bandwidth, SLO, and quality budget.
-
-```text
-KV COMPRESSION          █████████  up to 10x
-PD COMM TIME            ████████   9x lower
-END-TO-END LATENCY      ███████▌   8.5x lower
-ACCURACY                █████████  preserved
-```
 
 ## Where KVServe Helps
 
