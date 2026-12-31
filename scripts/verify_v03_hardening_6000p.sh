@@ -2,16 +2,28 @@
 # Turnkey Remote Verification & Compilerless Wheel Blind-Test Runner for KVServe v0.3 Hardening (T1–T6)
 # Usage (from local Mac repo root):
 #   bash scripts/verify_v03_hardening_6000p.sh
+# Override VERIFY_HOST, CPU_CONTAINER and GPU_CONTAINER for equivalent environments.
+# GPU_UUID optionally pins selection to one specific idle GPU.
 #
 # Enforces:
-# 1. Zero local Mac heavy test runs; all tests & benchmarks execute on `ssh 6000p`.
+# 1. Zero local Mac heavy test runs; all tests & benchmarks execute on the selected remote host.
 # 2. Automatic `nvidia-smi` check + `CUDA_VISIBLE_DEVICES` binding to the idle GPU.
-# 3. Cleanup of this run’s private temporary directories on both `6000p` host/containers and local Mac upon exit.
+# 3. Cleanup of this run’s private temporary directories on both the remote host/containers and local Mac upon exit.
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+VERIFY_HOST=${VERIFY_HOST:-6000p}
+CPU_CONTAINER=${CPU_CONTAINER:-lzd-docker}
+GPU_CONTAINER=${GPU_CONTAINER:-gyd_KV_6}
+GPU_UUID=${GPU_UUID:-}
+for name in "$VERIFY_HOST" "$CPU_CONTAINER" "$GPU_CONTAINER"; do
+  [[ "$name" =~ ^[[:alnum:]][[:alnum:]_.-]*$ ]] || exit 2
+done
+[[ -z "$GPU_UUID" || "$GPU_UUID" =~ ^GPU-[[:xdigit:]-]+$ ]] || exit 2
+[[ "$CPU_CONTAINER" != "$GPU_CONTAINER" ]] || exit 2
+echo "Acceptance host=$VERIFY_HOST cpu=$CPU_CONTAINER gpu=$GPU_CONTAINER"
 
 BASE=3c68da8fe022fb967bbd12714ea9d8287601c007
 git diff --exit-code "$BASE" -- kvserve_v1/compression/runtime/csrc kvserve/backends/dcu_hiplc_csrc
@@ -39,7 +51,7 @@ select_gpu() {
   local busy
   busy=$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader)
   IDLE_GPU=$(nvidia-smi --query-gpu=uuid,memory.used,utilization.gpu --format=csv,noheader,nounits |
-    awk -F, -v busy="$busy" '$2+0 < 64 && $3+0 == 0 && !index(busy,$1) {print $1; exit}')
+    awk -F, -v wanted="__GPU_UUID__" -v busy="$busy" '(!wanted || $1 == wanted) && $2+0 < 64 && $3+0 == 0 && !index(busy,$1) {print $1; exit}')
   [ -n "$IDLE_GPU" ] || { echo "No idle GPU" >&2; exit 1; }
   echo "CUDA_VISIBLE_DEVICES=$IDLE_GPU"
 }
@@ -372,7 +384,7 @@ test ! -d "$KVSERVE_CPU_SIMD_CACHE_DIR"
 exit "$failed"
 ' || failed=1
 
-echo "================ 5. BLACKWELL GPU + REAL Qwen2.5-7B-Instruct E2E & TIER-THROUGH IN gyd_KV_6 ================"
+echo "================ 5. CUDA GPU + REAL Qwen2.5-7B-Instruct E2E & TIER-THROUGH IN gyd_KV_6 ================"
 select_gpu
 docker cp /tmp/kvserve_v03_before_dir gyd_KV_6:/tmp/kvserve_v03_before_dir
 docker cp /tmp/kvserve_v03_remote_verify gyd_KV_6:/tmp/kvserve_v03_remote_verify
@@ -502,26 +514,26 @@ done
 exit "$failed"
 EOS
 
-REMOTE_DIR=$(ssh 6000p 'mktemp -d /tmp/kvserve_v03_XXXXXXXX')
+REMOTE_DIR=$(ssh "$VERIFY_HOST" 'mktemp -d /tmp/kvserve_v03_XXXXXXXX')
 [[ "$REMOTE_DIR" =~ ^/tmp/kvserve_v03_[[:alnum:]]{8}$ ]]
 cleanup() {
   rm -rf "$LOCAL_DIR"
-  ssh 6000p "set -e; for c in lzd-docker gyd_KV_6; do docker exec \$c rm -rf '$REMOTE_DIR'; done; rm -rf '$REMOTE_DIR'"
+  ssh "$VERIFY_HOST" "set -e; for c in $CPU_CONTAINER $GPU_CONTAINER; do docker exec \$c rm -rf '$REMOTE_DIR'; done; rm -rf '$REMOTE_DIR'"
   echo "Removed run directory $REMOTE_DIR from host and both containers"
 }
 trap cleanup EXIT
 echo "Run directory: $REMOTE_DIR"
-sed "s|/tmp/kvserve_v03_|$REMOTE_DIR/|g; s|$REMOTE_DIR/root|$REMOTE_DIR|g" "$LOCAL_DIR/run.sh" > "$LOCAL_DIR/payload.sh"
-ssh 6000p "set -e; for c in lzd-docker gyd_KV_6; do docker exec \$c mkdir '$REMOTE_DIR'; done"
+sed "s|lzd-docker|$CPU_CONTAINER|g; s|gyd_KV_6|$GPU_CONTAINER|g; s|__GPU_UUID__|$GPU_UUID|g; s|/tmp/kvserve_v03_|$REMOTE_DIR/|g; s|$REMOTE_DIR/root|$REMOTE_DIR|g" "$LOCAL_DIR/run.sh" > "$LOCAL_DIR/payload.sh"
+ssh "$VERIFY_HOST" "set -e; for c in $CPU_CONTAINER $GPU_CONTAINER; do docker exec \$c mkdir '$REMOTE_DIR'; done"
 git ls-files -z --cached --others --exclude-standard -- kvserve kvserve_v1 tests presets configs scripts examples assets docs benchmarks/artifacts/paper_repro README.md LICENSE MANIFEST.in pyproject.toml setup.py pytest.ini requirements.txt |
-  rsync -az --from0 --files-from=- ./ "6000p:$REMOTE_DIR/remote_verify/"
+  rsync -az --from0 --files-from=- ./ "$VERIFY_HOST:$REMOTE_DIR/remote_verify/"
 if [[ -n "${MOONCAKE_REPO:-}" ]]; then
   echo "Mooncake compatibility baseline: $(git -C "$MOONCAKE_REPO" rev-parse HEAD)"
   git -C "$MOONCAKE_REPO" archive HEAD python/mooncake/__init__.py python/mooncake/compression > "$LOCAL_DIR/mooncake.tar"
-  rsync -az "$LOCAL_DIR/mooncake.tar" "6000p:$REMOTE_DIR/"
+  rsync -az "$LOCAL_DIR/mooncake.tar" "$VERIFY_HOST:$REMOTE_DIR/"
 fi
-rsync -az "$LOCAL_DIR/before.tar" "$LOCAL_DIR/payload.sh" "6000p:$REMOTE_DIR/"
-ssh -o ServerAliveInterval=15 6000p "bash '$REMOTE_DIR/payload.sh'"
+rsync -az "$LOCAL_DIR/before.tar" "$LOCAL_DIR/payload.sh" "$VERIFY_HOST:$REMOTE_DIR/"
+ssh -o ServerAliveInterval=15 "$VERIFY_HOST" "bash '$REMOTE_DIR/payload.sh'"
 trap - EXIT
 cleanup
 echo "ALL_REMOTE_VERIFICATION_AND_CLEANUP_OK"
