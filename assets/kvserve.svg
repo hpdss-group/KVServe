@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="478" viewBox="0 0 840 478" role="img" aria-labelledby="title desc">
+  <title id="title">KVServe between inference engines and transfer or storage systems</title>
+  <desc id="desc">The inference engine schedules requests and owns the GPU cache. KVServe encodes outgoing KV blocks and restores incoming payloads. A transport sends the bytes to another worker or a cache stores them for reuse.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7.5" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#344b62"/>
+    </marker>
+    <g id="blocks" fill="#bed9ef" stroke="#29597d" stroke-width="1.4">
+      <rect width="32" height="28"/><rect x="38" width="32" height="28"/>
+      <rect x="76" width="32" height="28"/><rect x="114" width="32" height="28"/>
+    </g>
+    <g id="packed" fill="#f2d1cd" stroke="#913b34" stroke-width="1.4">
+      <rect width="12" height="28"/><rect x="16" width="12" height="28"/>
+      <rect x="32" width="12" height="28"/><rect x="48" width="12" height="28"/>
+    </g>
+  </defs>
+  <rect width="840" height="478" fill="white"/>
+  <g font-family="Arial, Helvetica, sans-serif" text-anchor="middle" fill="#162d44">
+    <rect x="12" y="12" width="816" height="92" rx="2" fill="#eff6fc" stroke="#6087a9" stroke-width="1.4"/>
+    <text x="420" y="50" font-size="25" font-weight="bold">Inference engines</text>
+    <text x="420" y="81" font-size="19">Schedule requests and manage GPU memory</text>
+    <use href="#blocks" x="54" y="44"/><use href="#blocks" x="640" y="44"/>
+    <path d="M180 104L274 173H566L660 104Z" fill="#f2f6fb"/>
+    <path d="M274 305H566L660 374H180Z" fill="#f1f7f4"/>
+    <g stroke="#344b62" stroke-width="2.5" fill="none" marker-end="url(#arrow)">
+      <path d="M180 105L270 170"/><path d="M566 173L656 107"/>
+      <path d="M274 305L184 371"/><path d="M660 374L570 308"/>
+    </g>
+    <g font-size="20" font-weight="bold">
+      <text x="137" y="150">Encode</text><text x="703" y="150">Restore</text>
+      <text x="420" y="144" fill="#315f82">KV blocks</text>
+      <text x="420" y="347" fill="#913b34">Compressed payloads</text>
+    </g>
+    <rect x="126" y="173" width="588" height="132" rx="2" fill="#fbfcfe" stroke="#243f5b" stroke-width="2"/>
+    <text x="420" y="214" font-size="32" font-weight="bold">KVServe</text>
+    <text x="420" y="244" font-size="20" fill="#344b62">Compression runtime</text>
+    <g font-size="19" font-weight="bold">
+      <text x="243" y="282">Transform</text><text x="420" y="282">Quantize</text><text x="597" y="282">Pack</text>
+    </g>
+    <g stroke="#344b62" stroke-width="2" fill="none" marker-end="url(#arrow)">
+      <path d="M305 275H353"/><path d="M487 275H535"/>
+    </g>
+    <rect x="12" y="374" width="816" height="92" rx="2" fill="#eff8f4" stroke="#558674" stroke-width="1.4"/>
+    <text x="420" y="412" font-size="25" font-weight="bold">Transport and storage</text>
+    <text x="420" y="443" font-size="19">Send to another worker or store for reuse</text>
+    <use href="#packed" x="150" y="406"/><use href="#packed" x="630" y="406"/>
+  </g>
+</svg>

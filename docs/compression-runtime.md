@@ -6,24 +6,17 @@ remain the responsibility of the transfer/storage adapter.
 
 ## Installation
 
-Install the package using the extra matching the CUDA major and desired runtime.
-Consumers do not need to clone KVServe or change `PYTHONPATH`. For example, after
-publishing this change, replace `<commit>` below with its full commit SHA:
+From a [KVServe checkout](../README.md#quick-start), choose **one** runtime for your CUDA version. For CUDA 13, use one of the commands below. For CUDA 12, replace `cu13` with `cu12`.
 
 ```bash
-# Standard runtime, CUDA 13; use runtime-cu12 for CUDA 12.
-uv pip install 'kvserve_v1[runtime,runtime-cu13] @ https://github.com/hpdps-group/KVServe/archive/<commit>.tar.gz'
+# Standard runtime
+python -m pip install '.[runtime,runtime-cu13]'
 
-# Optional fused runtime, CUDA 13; use runtime-fused-cu12 for CUDA 12.
-uv pip install 'kvserve_v1[runtime-fused-cu13] @ https://github.com/hpdps-group/KVServe/archive/<commit>.tar.gz'
+# Alternative for supported GPUs and layouts
+python -m pip install '.[runtime-fused-cu13]'
 ```
 
-For KVServe development from a local checkout, use
-`uv pip install '.[runtime,runtime-cu13]'` for the standard runtime, or
-`uv pip install '.[runtime-fused-cu13]'` for the fused runtime. The standard
-CUDA extra pins nvCOMP 5.3, while the fused extra pins nvCOMP 6.0; do not install
-both CUDA extras in the same environment. Older pinned archives retain their
-original dependencies.
+The standard runtime uses nvCOMP 5.3 and the fused runtime uses nvCOMP 6.0. Install them in separate environments.
 
 The runtime extras include Ninja. On NVIDIA CUDA, both standard execution paths
 use KVServe's BF16 Hadamard CUDA kernel. A matching CUDA compiler is required;
