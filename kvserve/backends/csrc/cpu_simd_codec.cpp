@@ -588,7 +588,10 @@ KVS_TARGET_AVX2 bool EncodeSingleGroupAvx2(const uint8_t* group_src, uint8_t* ou
     return true;
 }
 
-KVS_TARGET_AVX512 bool EncodeSingleGroupAvx512(const uint8_t* group_src, uint8_t* out, uint8_t* meta, int dtype) {
+template <bool Refine = false>
+KVS_TARGET_AVX512 bool EncodeSingleGroupAvx512(const uint8_t* group_src, uint8_t* out,
+                                                uint8_t* meta, int dtype, uint8_t* plane = nullptr) {
+    if constexpr (Refine) std::memset(plane, 0, 8);
     __m512 x[4];
     const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
     const __m512i max_fin = _mm512_set1_epi32(0x7f7fffff);
@@ -665,6 +668,9 @@ KVS_TARGET_AVX512 bool EncodeSingleGroupAvx512(const uint8_t* group_src, uint8_t
         return true;
     }
 
+    // Reuse the original BF16 values and the quantized lanes before packing.
+    alignas(64) float errors[64];
+    unsigned active = 0;
     const __m512 vmin = _mm512_set1_ps(q_min);
     const __m512 vinv = _mm512_set1_ps(inv_scale);
     const __m512 v0 = _mm512_setzero_ps(), v15 = _mm512_set1_ps(15.0f);
@@ -672,6 +678,16 @@ KVS_TARGET_AVX512 bool EncodeSingleGroupAvx512(const uint8_t* group_src, uint8_t
         __m512 s = _mm512_mul_ps(_mm512_sub_ps(x[i], vmin), vinv);
         s = _mm512_min_ps(_mm512_max_ps(s, v0), v15);
         s = _mm512_roundscale_ps(s, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        if constexpr (Refine) {
+            const __m512 center = _mm512_add_ps(_mm512_mul_ps(s, _mm512_set1_ps(scale)), vmin);
+            const __mmask16 interior = _mm512_cmp_ps_mask(s, v0, _CMP_GT_OQ) &
+                                       _mm512_cmp_ps_mask(s, v15, _CMP_LT_OQ);
+            const __mmask16 lanes = interior & ~((uint64_t{1} << out_idx) >> (16 * i));
+            const uint16_t signs = lanes & _mm512_cmp_ps_mask(x[i], center, _CMP_GT_OQ);
+            std::memcpy(plane + 2 * i, &signs, 2);
+            active += __builtin_popcount(lanes);
+            _mm512_store_ps(errors + 16 * i, _mm512_abs_ps(_mm512_maskz_sub_ps(lanes, x[i], center)));
+        }
         __m512i qi = _mm512_cvtps_epi32(s);
         __m128i q8 = _mm512_cvtepi32_epi8(qi);
         alignas(16) uint8_t nibbles[16];
@@ -679,6 +695,12 @@ KVS_TARGET_AVX512 bool EncodeSingleGroupAvx512(const uint8_t* group_src, uint8_t
         for (int k = 0; k < 8; ++k) {
             out[i * 8 + k] = static_cast<uint8_t>((nibbles[2 * k] & 15) | ((nibbles[2 * k + 1] & 15) << 4));
         }
+    }
+    if constexpr (Refine) {
+        // Same order and precision as the scalar tail and non-AVX-512 ISAs.
+        double error_sum = 0;
+        for (float e : errors) error_sum += e;
+        if (error_sum > active * 0.125 * scale) plane[out_idx / 8] |= 1u << (out_idx % 8);
     }
     return true;
 }
@@ -709,7 +731,9 @@ KVS_TARGET_AVX2 bool DecodeSingleGroupAvx2(const uint8_t* in, const uint8_t* met
     return true;
 }
 
-KVS_TARGET_AVX512 bool DecodeSingleGroupAvx512(const uint8_t* in, const uint8_t* meta, uint8_t* group_dst, int dtype) {
+template <bool Refine = false>
+KVS_TARGET_AVX512 bool DecodeSingleGroupAvx512(const uint8_t* in, const uint8_t* meta,
+                                                uint8_t* group_dst, int dtype, uint64_t plane = 0) {
     float scale = 0.0f, q_min = 0.0f, out_val = 0.0f;
     std::memcpy(&scale, meta, 4);
     std::memcpy(&q_min, meta + 4, 4);
@@ -738,7 +762,16 @@ KVS_TARGET_AVX512 bool DecodeSingleGroupAvx512(const uint8_t* in, const uint8_t*
                                 _mm512_cvtps_ph(out1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
         } else {
             for (int sub = 0; sub < 2; ++sub) {
-                const __m512 v = sub == 0 ? out0 : out1;
+                __m512 v = sub == 0 ? out0 : out1;
+                if constexpr (Refine) {
+                    const __m512 q = sub == 0 ? a : c;
+                    const __mmask16 lanes = _mm512_cmp_ps_mask(q, _mm512_setzero_ps(), _CMP_GT_OQ) &
+                                            _mm512_cmp_ps_mask(q, _mm512_set1_ps(15), _CMP_LT_OQ);
+                    const __mmask16 signs = static_cast<__mmask16>(plane >> (k + 16 * sub));
+                    const __m512 shift = _mm512_mask_blend_ps(signs, _mm512_set1_ps(-0.25f * scale),
+                                                              _mm512_set1_ps(0.25f * scale));
+                    v = _mm512_mask_add_ps(v, lanes, v, shift);
+                }
                 const __m512i bi = _mm512_castps_si512(v);
                 const __mmask16 spec = _mm512_cmpeq_epi32_mask(
                     _mm512_and_si512(bi, _mm512_set1_epi32(0x7f800000)), _mm512_set1_epi32(0x7f800000));
@@ -1288,6 +1321,22 @@ bool RefinePagedKeys(const uint8_t* src, uint8_t* dst, uint64_t count, int threa
             const auto* packed = Encode ? dst : src;
             const auto* meta = packed + PackedBytes(count) + g * kMetaBytes;
             const uint64_t offset = PayloadBytes(count) + base / 8;
+#if KVS_X86_SIMD
+            if (isa == kIsaAvx512 && n == 64) {
+                if constexpr (Encode) {
+                    if (EncodeSingleGroupAvx512<true>(src + 2 * base, dst + base / 2,
+                            dst + PackedBytes(count) + g * kMetaBytes, 1, dst + offset)) continue;
+                } else {
+                    uint64_t plane;
+                    std::memcpy(&plane, src + offset, 8);
+                    if (meta[12] < 64 && ((plane >> meta[12]) & 1u)) {
+                        if (!DecodeSingleGroupAvx512<true>(src + base / 2, meta, dst + 2 * base, 1, plane))
+                            valid.store(false, std::memory_order_relaxed);
+                        continue;
+                    }
+                }
+            }
+#endif
             const int bytes = (n + 7) / 8;
             if constexpr (Encode) {
                 EncodeFlatGroup(src, dst, count, 1, g, isa);
@@ -1307,7 +1356,8 @@ bool RefinePagedKeys(const uint8_t* src, uint8_t* dst, uint64_t count, int threa
             std::memcpy(&scale, meta, 4);
             std::memcpy(&lo, meta + 4, 4);
             if (scale == 0) continue;
-            double gain = 0;
+            double error_sum = 0;
+            unsigned active = 0;
             for (int i = 0; i < n; ++i) {
                 const int q = (packed[base / 2 + i / 2] >> (4 * (i % 2))) & 15;
                 if (i == outlier || q == 0 || q == 15) continue;
@@ -1316,15 +1366,15 @@ bool RefinePagedKeys(const uint8_t* src, uint8_t* dst, uint64_t count, int threa
                 if constexpr (Encode) {
                     const float x = ReadElem(src, base + i, 1);
                     if (x > center) dst[offset + i / 8] |= mask;
-                    const double error = std::abs(static_cast<double>(x) - center);
-                    gain += error - 0.125 * scale;
+                    error_sum += std::abs(x - center);
+                    ++active;
                 } else {
                     const float shift = (bits[i / 8] & mask) ? 0.25f : -0.25f;
                     WriteElem(dst, base + i, 1, center + shift * scale);
                 }
             }
             if constexpr (Encode) {
-                if (gain > 0) dst[offset + outlier / 8] |= 1u << (outlier % 8);
+                if (error_sum > active * 0.125 * scale) dst[offset + outlier / 8] |= 1u << (outlier % 8);
             }
         }
     });
